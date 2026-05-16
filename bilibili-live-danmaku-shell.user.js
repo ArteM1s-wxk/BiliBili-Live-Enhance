@@ -530,17 +530,27 @@
     if (!input || input.dataset.danmakuShellBound === '1') return;
 
     input.dataset.danmakuShellBound = '1';
-    console.log(LOG_PREFIX, '绑定输入框事件');
+    console.log(LOG_PREFIX, '绑定输入框事件 tag=' + (input.tagName || '?') +
+      ' id=' + (input.id || '') +
+      ' placeholder="' + (input.placeholder || '') + '"');
 
-    input.addEventListener('keydown', function (e) {
+    var keyHandler = function (e) {
+      // 首次按键静默验证事件是否触发
+      if (!input.dataset._bdsKeySeen) {
+        input.dataset._bdsKeySeen = '1';
+        console.log(LOG_PREFIX, '首次截获按键 key=' + e.key + ' composing=' + e.isComposing +
+          ' phase=' + (e.eventPhase === 1 ? 'capture' : e.eventPhase === 2 ? 'target' : 'bubble'));
+      }
+
       // IME 组合输入期间不处理（中文输入法选字等场景）
       if (e.isComposing) return;
 
       var text = InputAdapter.getValue(input);
 
       // Ctrl+U: 清空输入
-      if (e.ctrlKey && e.key === 'u') {
+      if (e.ctrlKey && (e.key === 'u' || e.key === 'U')) {
         e.preventDefault();
+        e.stopImmediatePropagation();
         InputAdapter.clear(input);
         return;
       }
@@ -549,6 +559,7 @@
       if (e.key === 'ArrowUp') {
         if (HistoryManager.length === 0) return;
         e.preventDefault();
+        e.stopImmediatePropagation();
         var prev = HistoryManager.previous(text);
         if (prev !== null) {
           InputAdapter.setValue(input, prev);
@@ -561,6 +572,7 @@
       if (e.key === 'ArrowDown') {
         if (HistoryManager.length === 0) return;
         e.preventDefault();
+        e.stopImmediatePropagation();
         var nextVal = HistoryManager.next();
         if (nextVal !== null) {
           InputAdapter.setValue(input, nextVal);
@@ -576,7 +588,7 @@
         // /clear
         if (trimmed === '/clear') {
           e.preventDefault();
-          e.stopPropagation();
+          e.stopImmediatePropagation();
           HistoryManager.clear();
           InputAdapter.clear(input);
           UI.showToast('历史记录已清空');
@@ -586,7 +598,7 @@
         // /history
         if (trimmed === '/history') {
           e.preventDefault();
-          e.stopPropagation();
+          e.stopImmediatePropagation();
           UI.hideHistoryPanel();
           var recent = HistoryManager.getRecent();
           UI.showHistoryPanel(recent, input);
@@ -599,7 +611,7 @@
         // /debug —— 诊断模式：在控制台打印所有输入候选
         if (trimmed === '/debug') {
           e.preventDefault();
-          e.stopPropagation();
+          e.stopImmediatePropagation();
           var scored = dumpInputCandidates();
           InputAdapter.clear(input);
           var msg = '已找到 ' + scored.length + ' 个输入候选，最高分 ' + (scored[0] ? scored[0].score : 'N/A') + '，详情请查看控制台 (F12)';
@@ -610,7 +622,7 @@
         // !关键词搜索
         if (trimmed.length > 1 && trimmed.charAt(0) === '!') {
           e.preventDefault();
-          e.stopPropagation();
+          e.stopImmediatePropagation();
           var keyword = trimmed.slice(1).trim();
           if (keyword) {
             var found = HistoryManager.search(keyword);
@@ -628,7 +640,13 @@
         // 普通弹幕：保存历史
         HistoryManager.save(trimmed);
       }
-    });
+    };
+
+    // 使用 capturing 阶段，确保在 Bilibili 框架之前处理事件
+    input.addEventListener('keydown', keyHandler, true);
+
+    // 存储引用以便检测元素是否被销毁重建
+    _boundInputRef = input;
   }
 
   // ── Observer + Polling ────────────────────────────────────────
@@ -637,9 +655,31 @@
   var _pollTimer = null;
   var _pollAttempts = 0;
   var _inputBound = false;
+  var _boundInputRef = null;
+
+  /**
+   * 检查已绑定的输入框是否仍在 DOM 中且可见
+   * React/Vue SPA 可能会销毁重建 DOM 元素
+   */
+  function isStale() {
+    if (!_inputBound || !_boundInputRef) return true;
+    if (!document.contains(_boundInputRef)) {
+      console.log(LOG_PREFIX, '已绑定输入框已从 DOM 移除，重新查找');
+      return true;
+    }
+    var rect = _boundInputRef.getBoundingClientRect();
+    if (rect.width < 20 || rect.height < 5) {
+      return true;
+    }
+    return false;
+  }
 
   function tryBindInput() {
-    if (_inputBound) return true;
+    if (_inputBound && !isStale()) return true;
+    if (isStale()) {
+      _inputBound = false;
+      _boundInputRef = null;
+    }
     var input = findDanmakuInput();
     if (input) {
       bindInput(input);
@@ -699,6 +739,9 @@
     HistoryManager: HistoryManager,
     get config() { return CONFIG; },
     get inputBound() { return _inputBound; },
+    get boundInput() { return _boundInputRef; },
+    isStale: isStale,
+    recheck: tryBindInput,
   };
 
   function main() {
