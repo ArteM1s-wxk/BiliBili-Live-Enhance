@@ -20,6 +20,9 @@
     HISTORY_PANEL_LIMIT: 10,
     TOAST_DURATION: 2000,
     OBSERVER_DEBOUNCE_MS: 300,
+    POLLING_INTERVAL_MS: 2000,
+    POLLING_MAX_ATTEMPTS: 30,
+    _debug: false,
   };
 
   // ── InputAdapter ──────────────────────────────────────────────
@@ -49,19 +52,36 @@
 
     moveCursorToEnd(input) {
       if (!input) return;
-      const len = this.getValue(input).length;
-      if (input.setSelectionRange) {
+      var len = this.getValue(input).length;
+      // textarea / input[type=text]
+      if (typeof input.setSelectionRange === 'function') {
         input.setSelectionRange(len, len);
       } else if (typeof input.selectionStart !== 'undefined') {
         input.selectionStart = len;
         input.selectionEnd = len;
       }
-      input.focus();
+      // contenteditable div
+      if (typeof input.focus === 'function') {
+        input.focus();
+        try {
+          var sel = window.getSelection();
+          if (sel && input.lastChild) {
+            var range = document.createRange();
+            range.setStartAfter(input.lastChild);
+            range.collapse(true);
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
+        } catch (e) { /* 某些情况下选区操作可能失败 */ }
+      }
     },
 
     _dispatchInput(input) {
-      const ev = new InputEvent('input', { bubbles: true, cancelable: true });
+      var ev = new InputEvent('input', { bubbles: true, cancelable: true });
       input.dispatchEvent(ev);
+      // 额外派发 change 事件，兼容不同框架的事件监听
+      var ce = new Event('change', { bubbles: true, cancelable: true });
+      input.dispatchEvent(ce);
     },
   };
 
@@ -329,46 +349,92 @@
   function isVisible(el) {
     if (!el) return false;
     var rect = el.getBoundingClientRect();
-    if (rect.width < 100 || rect.height < 10) return false;
+    // 放宽尺寸限制：Bilibili 输入框在加载过程中可能较窄
+    if (rect.width < 50 || rect.height < 8) return false;
     var cs = window.getComputedStyle(el);
     if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return false;
     return true;
   }
 
+  /**
+   * 深度遍历 Shadow DOM 查找匹配元素
+   */
+  function querySelectorAllDeep(root, selector) {
+    var results = [];
+    try {
+      var els = root.querySelectorAll(selector);
+      for (var i = 0; i < els.length; i++) {
+        results.push(els[i]);
+      }
+    } catch (e) { /* skip invalid selectors */ }
+    // 遍历子节点的 shadowRoot
+    var all = root.querySelectorAll('*');
+    for (var j = 0; j < all.length; j++) {
+      if (all[j].shadowRoot) {
+        var nested = querySelectorAllDeep(all[j].shadowRoot, selector);
+        for (var k = 0; k < nested.length; k++) {
+          results.push(nested[k]);
+        }
+      }
+    }
+    return results;
+  }
+
   function findDanmakuInput() {
-    // 尝试多种选择器查找弹幕输入框
+    // 按优先级排列的选择器，基于 Bilibili 实际 DOM 结构
     var selectors = [
-      // Bilibili 新版直播间常见输入框
+      // Bilibili 直播间核心选择器（根据真实 DOM）
+      '#chat-control-panel-vm textarea',
+      '#chat-control-panel-vm [contenteditable="true"]',
+      '.chat-input-ctnr textarea',
+      '.chat-input-ctnr [contenteditable="true"]',
+      '.chat-input textarea',
+      '.chat-input[contenteditable="true"]',
+      '.chat-input > textarea',
+      '.chat-control-panel textarea',
+      '.chat-control-panel [contenteditable="true"]',
+      // 带 placeholder 的 textarea / input
       'textarea[placeholder*="弹幕"]',
       'textarea[placeholder*="发送"]',
       'input[placeholder*="弹幕"]',
       'input[placeholder*="发送"]',
-      // 通用兜底
-      '.chat-input-ctnr textarea',
-      '.chat-input-area textarea',
-      '.chat-input textarea',
+      // 常见 class 组合
       '[class*="chat"] textarea',
+      '[class*="chat"] [contenteditable="true"]',
       '[class*="danmaku"] textarea',
       '[class*="danmu"] textarea',
-      '[class*="input"] textarea',
+      // 通用兜底
       'textarea',
       'input[type="text"]',
       '[contenteditable="true"]',
     ];
 
+    // 先尝试普通 DOM 查找
     for (var i = 0; i < selectors.length; i++) {
       try {
         var els = document.querySelectorAll(selectors[i]);
         for (var j = 0; j < els.length; j++) {
           if (isVisible(els[j])) {
-            console.log(LOG_PREFIX, '找到输入框：' + selectors[i]);
+            if (CONFIG._debug) console.log(LOG_PREFIX, '找到输入框（普通DOM）：' + selectors[i]);
             return els[j];
           }
         }
-      } catch (e) {
-        // 选择器语法错误时跳过
-      }
+      } catch (e) { /* skip */ }
     }
+
+    // Shadow DOM 深度穿透查找
+    for (var k = 0; k < selectors.length; k++) {
+      try {
+        var deepEls = querySelectorAllDeep(document.body, selectors[k]);
+        for (var m = 0; m < deepEls.length; m++) {
+          if (isVisible(deepEls[m])) {
+            if (CONFIG._debug) console.log(LOG_PREFIX, '找到输入框（Shadow DOM）：' + selectors[k]);
+            return deepEls[m];
+          }
+        }
+      } catch (e) { /* skip */ }
+    }
+
     return null;
   }
 
@@ -381,6 +447,9 @@
     console.log(LOG_PREFIX, '绑定输入框事件');
 
     input.addEventListener('keydown', function (e) {
+      // IME 组合输入期间不处理（中文输入法选字等场景）
+      if (e.isComposing) return;
+
       var text = InputAdapter.getValue(input);
 
       // Ctrl+U: 清空输入
@@ -465,19 +534,32 @@
     });
   }
 
-  // ── Observer ──────────────────────────────────────────────────
+  // ── Observer + Polling ────────────────────────────────────────
 
-  var _observerTimer = null;
+  var _lastCheckTime = 0;
+  var _pollTimer = null;
+  var _pollAttempts = 0;
+  var _inputBound = false;
+
+  function tryBindInput() {
+    if (_inputBound) return true;
+    var input = findDanmakuInput();
+    if (input) {
+      bindInput(input);
+      _inputBound = true;
+      stopPolling();
+      return true;
+    }
+    return false;
+  }
 
   function startObserver() {
+    // 使用 throttle 而非 debounce：至少间隔 300ms，避免直播弹幕持续刷屏导致永不清醒
     var observer = new MutationObserver(function () {
-      if (_observerTimer) clearTimeout(_observerTimer);
-      _observerTimer = setTimeout(function () {
-        var input = findDanmakuInput();
-        if (input) {
-          bindInput(input);
-        }
-      }, CONFIG.OBSERVER_DEBOUNCE_MS);
+      var now = Date.now();
+      if (now - _lastCheckTime < CONFIG.OBSERVER_DEBOUNCE_MS) return;
+      _lastCheckTime = now;
+      tryBindInput();
     });
 
     observer.observe(document.body, {
@@ -485,11 +567,30 @@
       subtree: true,
     });
 
-    // 初始查找
-    var input = findDanmakuInput();
-    if (input) bindInput(input);
-
     console.log(LOG_PREFIX, '已启动 DOM 监听');
+  }
+
+  function startPolling() {
+    if (_pollTimer) return;
+    console.log(LOG_PREFIX, '输入框尚未出现，启动轮询探测（每 ' + (CONFIG.POLLING_INTERVAL_MS / 1000) + ' 秒）...');
+    _pollTimer = setInterval(function () {
+      _pollAttempts++;
+      if (tryBindInput()) {
+        console.log(LOG_PREFIX, '轮询第 ' + _pollAttempts + ' 次找到输入框');
+        return;
+      }
+      if (_pollAttempts >= CONFIG.POLLING_MAX_ATTEMPTS) {
+        console.warn(LOG_PREFIX, '轮询 ' + CONFIG.POLLING_MAX_ATTEMPTS + ' 次仍未找到输入框，停止探测。请将当前页面 DOM 反馈给开发者。');
+        stopPolling();
+      }
+    }, CONFIG.POLLING_INTERVAL_MS);
+  }
+
+  function stopPolling() {
+    if (_pollTimer) {
+      clearInterval(_pollTimer);
+      _pollTimer = null;
+    }
   }
 
   // ── Main ──────────────────────────────────────────────────────
@@ -498,6 +599,12 @@
     try {
       HistoryManager.load();
       startObserver();
+
+      // 先尝试一次，找不到则启动轮询
+      if (!tryBindInput()) {
+        startPolling();
+      }
+
       console.log(LOG_PREFIX, 'v0.1.0 启动完成，历史 ' + HistoryManager.length + ' 条');
     } catch (e) {
       console.error(LOG_PREFIX, '启动失败：', e);
