@@ -549,212 +549,142 @@
     return scored;
   }
 
-  // ── Event Binding ─────────────────────────────────────────────
-
-  function bindInput(input) {
-    if (!input || input.dataset.danmakuShellBound === '1') return;
-
-    input.dataset.danmakuShellBound = '1';
-    console.log(LOG_PREFIX, '绑定输入框事件 tag=' + (input.tagName || '?') +
-      ' id=' + (input.id || '') +
-      ' placeholder="' + (input.placeholder || '') + '"');
-
-    var keyHandler = function (e) {
-      // 首次按键静默验证事件是否触发
-      if (!input.dataset._bdsKeySeen) {
-        input.dataset._bdsKeySeen = '1';
-        console.log(LOG_PREFIX, '首次截获按键 key=' + e.key + ' composing=' + e.isComposing +
-          ' phase=' + (e.eventPhase === 1 ? 'capture' : e.eventPhase === 2 ? 'target' : 'bubble'));
-      }
-
-      // IME 组合输入期间不处理（中文输入法选字等场景）
-      if (e.isComposing) return;
-
-      var text = InputAdapter.getValue(input);
-
-      // Ctrl+U: 清空输入
-      if (e.ctrlKey && (e.key === 'u' || e.key === 'U')) {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        InputAdapter.clear(input);
-        return;
-      }
-
-      // ArrowUp
-      if (e.key === 'ArrowUp') {
-        if (HistoryManager.length === 0) return;
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        var prev = HistoryManager.previous(text);
-        if (prev !== null) {
-          InputAdapter.setValue(input, prev);
-          InputAdapter.moveCursorToEnd(input);
-        }
-        return;
-      }
-
-      // ArrowDown
-      if (e.key === 'ArrowDown') {
-        if (HistoryManager.length === 0) return;
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        var nextVal = HistoryManager.next();
-        if (nextVal !== null) {
-          InputAdapter.setValue(input, nextVal);
-          InputAdapter.moveCursorToEnd(input);
-        }
-        return;
-      }
-
-      // Enter
-      if (e.key === 'Enter') {
-        var trimmed = text.trim();
-        // 诊断：在控制台输出 Enter 时实际读到的内容前缀
-        if (trimmed && (trimmed.charAt(0) === '/' || trimmed.charAt(0) === '!' || trimmed.charAt(0) === '！')) {
-          console.log(LOG_PREFIX, 'Enter命令检查: trimmed="' + trimmed + '" len=' + trimmed.length + ' firstChar=' + trimmed.charCodeAt(0).toString(16));
-        }
-
-        // /clear
-        if (trimmed === '/clear') {
-          e.preventDefault();
-          e.stopImmediatePropagation();
-          HistoryManager.clear();
-          InputAdapter.clear(input);
-          UI.showToast('历史记录已清空');
-          return;
-        }
-
-        // /his 或 /history
-        if (trimmed === '/his' || trimmed === '/history') {
-          e.preventDefault();
-          e.stopImmediatePropagation();
-          UI.hideHistoryPanel();
-          var recent = HistoryManager.getRecent();
-          UI.showHistoryPanel(recent, input, '历史弹幕（最近 ' + CONFIG.HISTORY_PANEL_LIMIT + ' 条）');
-          if (recent.length === 0) {
-            UI.showToast('暂无历史弹幕');
-          }
-          return;
-        }
-
-        // /debug
-        if (trimmed === '/debug') {
-          e.preventDefault();
-          e.stopImmediatePropagation();
-          var scored = dumpInputCandidates();
-          InputAdapter.clear(input);
-          var msg = '已找到 ' + scored.length + ' 个输入候选，详情请查看控制台 (F12)';
-          UI.showToast(msg);
-          return;
-        }
-
-        // !关键词搜索 —— 弹出面板列出所有匹配项（兼容半角 ! 和全角 ！）
-        if (trimmed.length > 1 && (trimmed.charAt(0) === '!' || trimmed.charAt(0) === '！')) {
-          e.preventDefault();
-          e.stopImmediatePropagation();
-          var keyword = trimmed.slice(1).trim();
-          if (!keyword) return;
-          var matches = HistoryManager.searchAll(keyword);
-          UI.hideHistoryPanel();
-          if (matches.length > 0) {
-            UI.showHistoryPanel(matches, input, '搜索 "' + keyword + '"（' + matches.length + ' 条匹配）');
-          } else {
-            UI.showToast('未找到匹配历史：' + keyword);
-          }
-          return;
-        }
-
-        // 普通弹幕：保存历史
-        HistoryManager.save(trimmed);
-      }
-    };
-
-    // 使用 capturing 阶段，确保在 Bilibili 框架之前处理事件
-    input.addEventListener('keydown', keyHandler, true);
-
-    // 存储引用以便检测元素是否被销毁重建
-    _boundInputRef = input;
-  }
-
-  // ── Observer + Polling ────────────────────────────────────────
-
-  var _lastCheckTime = 0;
-  var _pollTimer = null;
-  var _pollAttempts = 0;
-  var _inputBound = false;
-  var _boundInputRef = null;
+  // ── Document-Level Event Handler ──────────────────────────────
 
   /**
-   * 检查已绑定的输入框是否仍在 DOM 中且可见
-   * React/Vue SPA 可能会销毁重建 DOM 元素
+   * 判断 activeElement 是否"像弹幕输入框"
+   * 不再需要找到并绑定特定元素，直接检测当前焦点元素
    */
-  function isStale() {
-    if (!_inputBound || !_boundInputRef) return true;
-    if (!document.contains(_boundInputRef)) {
-      console.log(LOG_PREFIX, '已绑定输入框已从 DOM 移除，重新查找');
-      return true;
+  function looksLikeDanmakuInput(el) {
+    if (!el) return false;
+    var tag = el.tagName;
+    if (tag === 'TEXTAREA') return true;
+    if (tag === 'INPUT') {
+      var t = (el.type || '').toLowerCase();
+      if (t === 'text' || t === '') {
+        return el.getBoundingClientRect().width > 80;
+      }
+      return false;
     }
-    var rect = _boundInputRef.getBoundingClientRect();
-    if (rect.width < 20 || rect.height < 5) {
-      return true;
-    }
+    var ce = el.getAttribute('contenteditable');
+    if (ce === 'true' || ce === '' || ce === 'plaintext-only') return true;
     return false;
   }
 
-  function tryBindInput() {
-    if (_inputBound && !isStale()) return true;
-    if (isStale()) {
-      _inputBound = false;
-      _boundInputRef = null;
+  var _keySeen = false;
+
+  function onDocumentKeydown(e) {
+    var activeEl = document.activeElement;
+    if (!looksLikeDanmakuInput(activeEl)) return;
+
+    if (!_keySeen) {
+      _keySeen = true;
+      console.log(LOG_PREFIX, '首次截获按键 key=' + e.key +
+        ' tag=' + (activeEl.tagName || '?') +
+        ' placeholder="' + (activeEl.placeholder || '') + '"');
     }
-    var input = findDanmakuInput();
-    if (input) {
-      bindInput(input);
-      _inputBound = true;
-      stopPolling();
-      return true;
+
+    if (e.isComposing) return;
+
+    var text = InputAdapter.getValue(activeEl);
+
+    // Ctrl+U: 清空输入
+    if (e.ctrlKey && (e.key === 'u' || e.key === 'U')) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      InputAdapter.clear(activeEl);
+      return;
     }
-    return false;
-  }
 
-  function startObserver() {
-    // 使用 throttle 而非 debounce：至少间隔 300ms，避免直播弹幕持续刷屏导致永不清醒
-    var observer = new MutationObserver(function () {
-      var now = Date.now();
-      if (now - _lastCheckTime < CONFIG.OBSERVER_DEBOUNCE_MS) return;
-      _lastCheckTime = now;
-      tryBindInput();
-    });
+    // ArrowUp
+    if (e.key === 'ArrowUp') {
+      if (HistoryManager.length === 0) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      var prev = HistoryManager.previous(text);
+      if (prev !== null) {
+        InputAdapter.setValue(activeEl, prev);
+        InputAdapter.moveCursorToEnd(activeEl);
+      }
+      return;
+    }
 
-    observer.observe(document.body, {
-      childList: true,
-      subtree: true,
-    });
+    // ArrowDown
+    if (e.key === 'ArrowDown') {
+      if (HistoryManager.length === 0) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      var nextVal = HistoryManager.next();
+      if (nextVal !== null) {
+        InputAdapter.setValue(activeEl, nextVal);
+        InputAdapter.moveCursorToEnd(activeEl);
+      }
+      return;
+    }
 
-    console.log(LOG_PREFIX, '已启动 DOM 监听');
-  }
+    // Enter
+    if (e.key === 'Enter') {
+      var trimmed = text.trim();
 
-  function startPolling() {
-    if (_pollTimer) return;
-    console.log(LOG_PREFIX, '输入框尚未出现，启动轮询探测（每 ' + (CONFIG.POLLING_INTERVAL_MS / 1000) + ' 秒）...');
-    _pollTimer = setInterval(function () {
-      _pollAttempts++;
-      if (tryBindInput()) {
-        console.log(LOG_PREFIX, '轮询第 ' + _pollAttempts + ' 次找到输入框');
+      if (trimmed && (trimmed.charAt(0) === '/' || trimmed.charAt(0) === '!' || trimmed.charAt(0) === '！')) {
+        console.log(LOG_PREFIX, 'Enter命令: trimmed="' + trimmed + '" len=' + trimmed.length);
+      }
+
+      // /clear
+      if (trimmed === '/clear') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        HistoryManager.clear();
+        InputAdapter.clear(activeEl);
+        UI.showToast('历史记录已清空');
         return;
       }
-      if (_pollAttempts >= CONFIG.POLLING_MAX_ATTEMPTS) {
-        console.warn(LOG_PREFIX, '轮询 ' + CONFIG.POLLING_MAX_ATTEMPTS + ' 次仍未找到输入框，停止探测。请将当前页面 DOM 反馈给开发者。');
-        stopPolling();
+
+      // /his 或 /history
+      if (trimmed === '/his' || trimmed === '/history') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        UI.hideHistoryPanel();
+        var recent = HistoryManager.getRecent();
+        UI.showHistoryPanel(recent, activeEl, '历史弹幕（最近 ' + CONFIG.HISTORY_PANEL_LIMIT + ' 条）');
+        if (recent.length === 0) UI.showToast('暂无历史弹幕');
+        return;
       }
-    }, CONFIG.POLLING_INTERVAL_MS);
+
+      // /debug
+      if (trimmed === '/debug') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        var scored = dumpInputCandidates();
+        InputAdapter.clear(activeEl);
+        UI.showToast('已找到 ' + scored.length + ' 个输入候选，详情查看控制台 (F12)');
+        return;
+      }
+
+      // !关键词搜索（兼容半角 ! 和全角 ！）
+      if (trimmed.length > 1 && (trimmed.charAt(0) === '!' || trimmed.charAt(0) === '！')) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        var keyword = trimmed.slice(1).trim();
+        if (!keyword) return;
+        var matches = HistoryManager.searchAll(keyword);
+        UI.hideHistoryPanel();
+        if (matches.length > 0) {
+          UI.showHistoryPanel(matches, activeEl, '搜索 "' + keyword + '"（' + matches.length + ' 条匹配）');
+        } else {
+          UI.showToast('未找到匹配历史：' + keyword);
+        }
+        return;
+      }
+
+      // 普通弹幕：保存历史
+      HistoryManager.save(trimmed);
+    }
   }
 
-  function stopPolling() {
-    if (_pollTimer) {
-      clearInterval(_pollTimer);
-      _pollTimer = null;
-    }
+  function installKeyHandler() {
+    document.addEventListener('keydown', onDocumentKeydown, true);
+    console.log(LOG_PREFIX, '文档级键盘监听已安装（capturing 阶段）');
   }
 
   // ── Main ──────────────────────────────────────────────────────
@@ -765,28 +695,18 @@
     dumpInputCandidates: dumpInputCandidates,
     HistoryManager: HistoryManager,
     get config() { return CONFIG; },
-    get inputBound() { return _inputBound; },
-    get boundInput() { return _boundInputRef; },
-    isStale: isStale,
-    recheck: tryBindInput,
   };
 
   function main() {
     try {
-      console.log(LOG_PREFIX, 'main() 开始执行，readyState=' + document.readyState + ', body=' + !!document.body);
+      console.log(LOG_PREFIX, 'main() 开始，readyState=' + document.readyState);
       HistoryManager.load();
-      startObserver();
-
-      // 先尝试一次，找不到则启动轮询
-      if (!tryBindInput()) {
-        startPolling();
-      }
-
+      installKeyHandler();
       console.log(LOG_PREFIX, 'v0.1.0 启动完成，历史 ' + HistoryManager.length + ' 条');
       UI.showToast('Danmaku Shell 已就绪');
     } catch (e) {
       console.error(LOG_PREFIX, '启动失败：', e);
-      UI.showToast('Danmaku Shell 启动失败，请查看控制台 (F12)');
+      UI.showToast('Danmaku Shell 启动失败，查看控制台 (F12)');
     }
   }
 
