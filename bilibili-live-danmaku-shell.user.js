@@ -688,6 +688,15 @@
 
   // ── Main ──────────────────────────────────────────────────────
 
+  // 暴露到全局，方便在控制台手动调试
+  window.__BDS__ = {
+    findDanmakuInput: findDanmakuInput,
+    dumpInputCandidates: dumpInputCandidates,
+    HistoryManager: HistoryManager,
+    get config() { return CONFIG; },
+    get inputBound() { return _inputBound; },
+  };
+
   function main() {
     try {
       HistoryManager.load();
