@@ -213,20 +213,20 @@
       var el = document.createElement('div');
       el.textContent = message;
       var s = el.style;
-      s.position = 'fixed';
-      s.bottom = '80px';
-      s.left = '50%';
-      s.transform = 'translateX(-50%)';
-      s.backgroundColor = 'rgba(0,0,0,0.8)';
-      s.color = '#fff';
-      s.padding = '8px 20px';
-      s.borderRadius = '6px';
-      s.fontSize = '14px';
-      s.zIndex = '99999';
-      s.pointerEvents = 'none';
-      s.transition = 'opacity 0.3s';
-      s.opacity = '1';
-      s.whiteSpace = 'nowrap';
+      s.setProperty('position', 'fixed', 'important');
+      s.setProperty('bottom', '80px', 'important');
+      s.setProperty('left', '50%', 'important');
+      s.setProperty('transform', 'translateX(-50%)', 'important');
+      s.setProperty('background-color', 'rgba(0,0,0,0.85)', 'important');
+      s.setProperty('color', '#fff', 'important');
+      s.setProperty('padding', '8px 20px', 'important');
+      s.setProperty('border-radius', '6px', 'important');
+      s.setProperty('font-size', '14px', 'important');
+      s.setProperty('z-index', '2147483647', 'important');
+      s.setProperty('pointer-events', 'none', 'important');
+      s.setProperty('transition', 'opacity 0.3s', 'important');
+      s.setProperty('opacity', '1', 'important');
+      s.setProperty('white-space', 'nowrap', 'important');
       document.body.appendChild(el);
       this._toastEl = el;
       var self = this;
@@ -246,40 +246,41 @@
       var panel = document.createElement('div');
       panel.className = 'bds-history-panel';
       var s = panel.style;
-      s.position = 'fixed';
-      s.bottom = '60px';
-      s.left = '50%';
-      s.transform = 'translateX(-50%)';
-      s.backgroundColor = 'rgba(30,30,30,0.95)';
-      s.color = '#eee';
-      s.borderRadius = '8px';
-      s.padding = '12px 16px';
-      s.zIndex = '100000';
-      s.minWidth = '340px';
-      s.maxWidth = '520px';
-      s.maxHeight = '400px';
-      s.overflowY = 'auto';
-      s.boxShadow = '0 4px 24px rgba(0,0,0,0.5)';
-      s.fontSize = '14px';
-      s.lineHeight = '1.6';
+      s.setProperty('position', 'fixed', 'important');
+      s.setProperty('bottom', '60px', 'important');
+      s.setProperty('left', '50%', 'important');
+      s.setProperty('transform', 'translateX(-50%)', 'important');
+      s.setProperty('background-color', 'rgba(24,24,24,0.97)', 'important');
+      s.setProperty('color', '#eee', 'important');
+      s.setProperty('border-radius', '8px', 'important');
+      s.setProperty('padding', '12px 16px', 'important');
+      s.setProperty('z-index', '2147483646', 'important');
+      s.setProperty('min-width', '340px', 'important');
+      s.setProperty('max-width', '520px', 'important');
+      s.setProperty('max-height', '400px', 'important');
+      s.setProperty('overflow-y', 'auto', 'important');
+      s.setProperty('box-shadow', '0 4px 24px rgba(0,0,0,0.6)', 'important');
+      s.setProperty('font-size', '14px', 'important');
+      s.setProperty('line-height', '1.6', 'important');
+      s.setProperty('font-family', 'inherit', 'important');
 
       var header = document.createElement('div');
       header.textContent = '历史弹幕（最近 ' + CONFIG.HISTORY_PANEL_LIMIT + ' 条）';
-      header.style.fontSize = '12px';
-      header.style.color = '#999';
-      header.style.marginBottom = '8px';
-      header.style.borderBottom = '1px solid rgba(255,255,255,0.1)';
-      header.style.paddingBottom = '6px';
-      header.style.display = 'flex';
-      header.style.justifyContent = 'space-between';
-      header.style.alignItems = 'center';
+      header.style.setProperty('font-size', '12px', 'important');
+      header.style.setProperty('color', '#aaa', 'important');
+      header.style.setProperty('margin-bottom', '8px', 'important');
+      header.style.setProperty('border-bottom', '1px solid rgba(255,255,255,0.15)', 'important');
+      header.style.setProperty('padding-bottom', '6px', 'important');
+      header.style.setProperty('display', 'flex', 'important');
+      header.style.setProperty('justify-content', 'space-between', 'important');
+      header.style.setProperty('align-items', 'center', 'important');
 
       var closeBtn = document.createElement('span');
       closeBtn.textContent = '✕';
-      closeBtn.style.cursor = 'pointer';
-      closeBtn.style.fontSize = '16px';
-      closeBtn.style.color = '#999';
-      closeBtn.style.padding = '0 4px';
+      closeBtn.style.setProperty('cursor', 'pointer', 'important');
+      closeBtn.style.setProperty('font-size', '16px', 'important');
+      closeBtn.style.setProperty('color', '#aaa', 'important');
+      closeBtn.style.setProperty('padding', '0 4px', 'important');
       closeBtn.addEventListener('click', function () {
         UI.hideHistoryPanel();
       });
@@ -289,31 +290,42 @@
       if (historyList.length === 0) {
         var emptyEl = document.createElement('div');
         emptyEl.textContent = '暂无历史弹幕';
-        emptyEl.style.color = '#888';
-        emptyEl.style.textAlign = 'center';
-        emptyEl.style.padding = '16px 0';
+        emptyEl.style.setProperty('color', '#aaa', 'important');
+        emptyEl.style.setProperty('text-align', 'center', 'important');
+        emptyEl.style.setProperty('padding', '16px 0', 'important');
         panel.appendChild(emptyEl);
       } else {
         for (var i = 0; i < historyList.length; i++) {
           (function (text) {
             var item = document.createElement('div');
+            item.style.setProperty('display', 'flex', 'important');
+            item.style.setProperty('align-items', 'baseline', 'important');
+            item.style.setProperty('padding', '6px 0', 'important');
+            item.style.setProperty('cursor', 'pointer', 'important');
+            item.style.setProperty('border-bottom', '1px solid rgba(255,255,255,0.06)', 'important');
+            item.style.setProperty('color', '#e0e0e0', 'important');
+
             var num = document.createElement('span');
             num.textContent = (i + 1) + '. ';
-            num.style.color = '#666';
-            num.style.fontSize = '12px';
+            num.style.setProperty('color', '#888', 'important');
+            num.style.setProperty('font-size', '12px', 'important');
+            num.style.setProperty('flex-shrink', '0', 'important');
             item.appendChild(num);
+
             var span = document.createElement('span');
             span.textContent = text;
-            span.style.cursor = 'pointer';
-            span.style.wordBreak = 'break-all';
-            item.style.padding = '4px 0';
-            item.style.cursor = 'pointer';
-            item.style.borderBottom = '1px solid rgba(255,255,255,0.04)';
+            span.style.setProperty('cursor', 'pointer', 'important');
+            span.style.setProperty('word-break', 'break-all', 'important');
+            span.style.setProperty('color', '#fff', 'important');
+            span.style.setProperty('font-size', '14px', 'important');
+            span.style.setProperty('line-height', '1.5', 'important');
+            item.appendChild(span);
+
             item.addEventListener('mouseenter', function () {
-              item.style.backgroundColor = 'rgba(255,255,255,0.08)';
+              item.style.setProperty('background-color', 'rgba(255,255,255,0.1)', 'important');
             });
             item.addEventListener('mouseleave', function () {
-              item.style.backgroundColor = '';
+              item.style.setProperty('background-color', 'transparent', 'important');
             });
             item.addEventListener('click', function () {
               InputAdapter.setValue(input, text);
@@ -584,6 +596,10 @@
       // Enter
       if (e.key === 'Enter') {
         var trimmed = text.trim();
+        // 诊断：在控制台输出 Enter 时实际读到的内容前缀
+        if (trimmed && (trimmed.charAt(0) === '/' || trimmed.charAt(0) === '!' || trimmed.charAt(0) === '！')) {
+          console.log(LOG_PREFIX, 'Enter命令检查: trimmed="' + trimmed + '" len=' + trimmed.length + ' firstChar=' + trimmed.charCodeAt(0).toString(16));
+        }
 
         // /clear
         if (trimmed === '/clear') {
@@ -608,31 +624,30 @@
           return;
         }
 
-        // /debug —— 诊断模式：在控制台打印所有输入候选
+        // /debug
         if (trimmed === '/debug') {
           e.preventDefault();
           e.stopImmediatePropagation();
           var scored = dumpInputCandidates();
           InputAdapter.clear(input);
-          var msg = '已找到 ' + scored.length + ' 个输入候选，最高分 ' + (scored[0] ? scored[0].score : 'N/A') + '，详情请查看控制台 (F12)';
+          var msg = '已找到 ' + scored.length + ' 个输入候选，详情请查看控制台 (F12)';
           UI.showToast(msg);
           return;
         }
 
-        // !关键词搜索
-        if (trimmed.length > 1 && trimmed.charAt(0) === '!') {
+        // !关键词搜索（兼容半角 ! 和全角 ！）
+        if (trimmed.length > 1 && (trimmed.charAt(0) === '!' || trimmed.charAt(0) === '！')) {
           e.preventDefault();
           e.stopImmediatePropagation();
           var keyword = trimmed.slice(1).trim();
-          if (keyword) {
-            var found = HistoryManager.search(keyword);
-            if (found !== null) {
-              InputAdapter.setValue(input, found);
-              InputAdapter.moveCursorToEnd(input);
-              UI.showToast('已填入历史弹幕');
-            } else {
-              UI.showToast('未找到匹配历史：' + keyword);
-            }
+          if (!keyword) return;
+          var found = HistoryManager.search(keyword);
+          if (found !== null) {
+            InputAdapter.setValue(input, found);
+            InputAdapter.moveCursorToEnd(input);
+            UI.showToast('已填入历史弹幕');
+          } else {
+            UI.showToast('未找到匹配历史：' + keyword);
           }
           return;
         }
