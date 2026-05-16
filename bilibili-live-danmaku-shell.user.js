@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         Bilibili Live Danmaku Shell
-// @namespace    https://github.com/yourname/bilibili-live-danmaku-shell
+// @namespace    https://github.com/ArteM1s-wxk/BiliBili-Live-Enhance
 // @version      0.1.0
 // @description  为 Bilibili 直播间弹幕输入框增加类 Shell 的历史记录与快捷编辑功能
-// @author       yourname
+// @author       ArteM1s-wxk
 // @match        https://live.bilibili.com/*
 // @grant        GM_getValue
 // @grant        GM_setValue
