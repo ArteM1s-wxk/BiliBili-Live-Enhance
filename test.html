@@ -225,6 +225,15 @@ function GM_setValue(key, val) {
       }
       return null;
     },
+    searchAll: function(keyword) {
+      var kw = keyword.trim().toLowerCase();
+      if (!kw) return [];
+      var results = [];
+      for (var i = this._history.length - 1; i >= 0; i--) {
+        if (this._history[i].toLowerCase().indexOf(kw) !== -1) { results.push(this._history[i]); }
+      }
+      return results;
+    },
     clear: function() {
       this._history = []; this._index = 0; this._draft = '';
       try { GM_setValue(CONFIG.STORAGE_KEY, []); } catch(e) {}
@@ -261,7 +270,8 @@ function GM_setValue(key, val) {
       }, CONFIG.TOAST_DURATION);
     },
     _panelEl: null,
-    showHistoryPanel: function(historyList, input) {
+    showHistoryPanel: function(historyList, input, title) {
+      title = title || '历史弹幕（最近 ' + CONFIG.HISTORY_PANEL_LIMIT + ' 条）';
       this.hideHistoryPanel();
       var panel = document.createElement('div');
       panel.className = 'bds-history-panel';
@@ -273,7 +283,7 @@ function GM_setValue(key, val) {
       s.fontSize = '14px'; s.lineHeight = '1.6';
 
       var header = document.createElement('div');
-      header.textContent = '历史弹幕（最近 ' + CONFIG.HISTORY_PANEL_LIMIT + ' 条）';
+      header.textContent = title;
       header.style.fontSize = '12px'; header.style.color = '#999'; header.style.marginBottom = '8px';
       header.style.borderBottom = '1px solid rgba(255,255,255,0.1)'; header.style.paddingBottom = '6px';
       header.style.display = 'flex'; header.style.justifyContent = 'space-between'; header.style.alignItems = 'center';
@@ -357,11 +367,11 @@ function GM_setValue(key, val) {
           HistoryManager.clear(); InputAdapter.clear(input); UI.showToast('历史记录已清空');
           return;
         }
-        if (trimmed === '/history') {
+        if (trimmed === '/his' || trimmed === '/history') {
           e.preventDefault(); e.stopPropagation();
           UI.hideHistoryPanel();
           var recent = HistoryManager.getRecent();
-          UI.showHistoryPanel(recent, input);
+          UI.showHistoryPanel(recent, input, '历史弹幕（最近 ' + CONFIG.HISTORY_PANEL_LIMIT + ' 条）');
           if (recent.length === 0) UI.showToast('暂无历史弹幕');
           return;
         }
@@ -369,9 +379,13 @@ function GM_setValue(key, val) {
           e.preventDefault(); e.stopPropagation();
           var keyword = trimmed.slice(1).trim();
           if (keyword) {
-            var found = HistoryManager.search(keyword);
-            if (found !== null) { InputAdapter.setValue(input, found); InputAdapter.moveCursorToEnd(input); UI.showToast('已填入历史弹幕'); }
-            else { UI.showToast('未找到匹配历史：' + keyword); }
+            var matches = HistoryManager.searchAll(keyword);
+            UI.hideHistoryPanel();
+            if (matches.length > 0) {
+              UI.showHistoryPanel(matches, input, '搜索 "' + keyword + '"（' + matches.length + ' 条匹配）');
+            } else {
+              UI.showToast('未找到匹配历史：' + keyword);
+            }
           }
           return;
         }
@@ -549,15 +563,20 @@ function testScenario6() {
     setInput('主播用的是什么显卡'); simEnter(inp);
     setInput('今天直播画质不错'); simEnter(inp);
 
+    // !显卡 应弹出面板，面板中应包含匹配项（而非直接填入）
     setInput('!显卡');
     simEnter(inp);
+    var panel = document.querySelector('.bds-history-panel');
+    assert(panel !== null, '!显卡应弹出搜索结果面板');
+    assert(panel.textContent.indexOf('主播用的是什么显卡') !== -1, '面板应包含匹配项');
+    // 关闭面板
+    var closeBtn = panel.querySelector('span');
+    if (closeBtn) closeBtn.click();
 
-    assert(IA.getValue(inp) === '主播用的是什么显卡', '!显卡搜索应填入最新匹配，实际: ' + IA.getValue(inp));
-
-    // 测试未找到
+    // !不存在 应提示未找到
     setInput('!不存在');
     simEnter(inp);
-    assert(IA.getValue(inp) === '!不存在', '未找到时保留原输入，实际: ' + IA.getValue(inp));
+    assert(IA.getValue(inp) === '!不存在', '未找到时保留原输入');
 
     setStatus(6, true);
   } catch(e) { setStatus(6, false); console.error('场景6失败:', e); }

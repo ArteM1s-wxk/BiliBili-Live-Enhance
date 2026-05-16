@@ -177,6 +177,18 @@
       return null;
     },
 
+    searchAll(keyword) {
+      var kw = keyword.trim().toLowerCase();
+      if (!kw) return [];
+      var results = [];
+      for (var i = this._history.length - 1; i >= 0; i--) {
+        if (this._history[i].toLowerCase().indexOf(kw) !== -1) {
+          results.push(this._history[i]);
+        }
+      }
+      return results; // 从新到旧
+    },
+
     clear() {
       this._history = [];
       this._index = 0;
@@ -241,8 +253,9 @@
 
     _panelEl: null,
 
-    showHistoryPanel(historyList, input) {
+    showHistoryPanel(historyList, input, title) {
       this.hideHistoryPanel();
+      title = title || '历史弹幕（最近 ' + CONFIG.HISTORY_PANEL_LIMIT + ' 条）';
       var panel = document.createElement('div');
       panel.className = 'bds-history-panel';
       var s = panel.style;
@@ -265,7 +278,7 @@
       s.setProperty('font-family', 'inherit', 'important');
 
       var header = document.createElement('div');
-      header.textContent = '历史弹幕（最近 ' + CONFIG.HISTORY_PANEL_LIMIT + ' 条）';
+      header.textContent = title;
       header.style.setProperty('font-size', '12px', 'important');
       header.style.setProperty('color', '#aaa', 'important');
       header.style.setProperty('margin-bottom', '8px', 'important');
@@ -611,13 +624,13 @@
           return;
         }
 
-        // /history
-        if (trimmed === '/history') {
+        // /his 或 /history
+        if (trimmed === '/his' || trimmed === '/history') {
           e.preventDefault();
           e.stopImmediatePropagation();
           UI.hideHistoryPanel();
           var recent = HistoryManager.getRecent();
-          UI.showHistoryPanel(recent, input);
+          UI.showHistoryPanel(recent, input, '历史弹幕（最近 ' + CONFIG.HISTORY_PANEL_LIMIT + ' 条）');
           if (recent.length === 0) {
             UI.showToast('暂无历史弹幕');
           }
@@ -635,17 +648,16 @@
           return;
         }
 
-        // !关键词搜索（兼容半角 ! 和全角 ！）
+        // !关键词搜索 —— 弹出面板列出所有匹配项（兼容半角 ! 和全角 ！）
         if (trimmed.length > 1 && (trimmed.charAt(0) === '!' || trimmed.charAt(0) === '！')) {
           e.preventDefault();
           e.stopImmediatePropagation();
           var keyword = trimmed.slice(1).trim();
           if (!keyword) return;
-          var found = HistoryManager.search(keyword);
-          if (found !== null) {
-            InputAdapter.setValue(input, found);
-            InputAdapter.moveCursorToEnd(input);
-            UI.showToast('已填入历史弹幕');
+          var matches = HistoryManager.searchAll(keyword);
+          UI.hideHistoryPanel();
+          if (matches.length > 0) {
+            UI.showHistoryPanel(matches, input, '搜索 "' + keyword + '"（' + matches.length + ' 条匹配）');
           } else {
             UI.showToast('未找到匹配历史：' + keyword);
           }
