@@ -13,6 +13,10 @@
 (function () {
   'use strict';
 
+  // 最早期的日志，验证脚本是否被注入
+  console.log('%c[BiliDanmakuShell] %c脚本已注入，等待页面就绪...',
+    'color:#00a1d6;font-weight:bold', 'color:inherit');
+
   const LOG_PREFIX = '[BiliDanmakuShell]';
   const CONFIG = {
     STORAGE_KEY: 'bili_live_danmaku_shell_history',
@@ -699,6 +703,7 @@
 
   function main() {
     try {
+      console.log(LOG_PREFIX, 'main() 开始执行，readyState=' + document.readyState + ', body=' + !!document.body);
       HistoryManager.load();
       startObserver();
 
@@ -708,8 +713,10 @@
       }
 
       console.log(LOG_PREFIX, 'v0.1.0 启动完成，历史 ' + HistoryManager.length + ' 条');
+      UI.showToast('Danmaku Shell 已就绪');
     } catch (e) {
       console.error(LOG_PREFIX, '启动失败：', e);
+      UI.showToast('Danmaku Shell 启动失败，请查看控制台 (F12)');
     }
   }
 
