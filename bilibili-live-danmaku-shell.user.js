@@ -346,96 +346,178 @@
 
   // ── Input Finder ──────────────────────────────────────────────
 
-  function isVisible(el) {
-    if (!el) return false;
-    var rect = el.getBoundingClientRect();
-    // 放宽尺寸限制：Bilibili 输入框在加载过程中可能较窄
-    if (rect.width < 50 || rect.height < 8) return false;
-    var cs = window.getComputedStyle(el);
-    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return false;
-    return true;
-  }
-
   /**
-   * 深度遍历 Shadow DOM 查找匹配元素
+   * 收集 DOM 树中所有可输入元素（穿透 Shadow DOM 和 iframe）
    */
-  function querySelectorAllDeep(root, selector) {
+  function collectAllInputs(root) {
     var results = [];
     try {
-      var els = root.querySelectorAll(selector);
-      for (var i = 0; i < els.length; i++) {
-        results.push(els[i]);
+      // 查找所有可能的输入元素
+      var tags = root.querySelectorAll('textarea, input[type="text"], input:not([type]), [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]');
+      for (var i = 0; i < tags.length; i++) {
+        results.push({ el: tags[i], score: 0 });
       }
-    } catch (e) { /* skip invalid selectors */ }
-    // 遍历子节点的 shadowRoot
+    } catch (e) { /* skip */ }
+
+    // 穿透 shadowRoot
     var all = root.querySelectorAll('*');
     for (var j = 0; j < all.length; j++) {
       if (all[j].shadowRoot) {
-        var nested = querySelectorAllDeep(all[j].shadowRoot, selector);
+        var nested = collectAllInputs(all[j].shadowRoot);
         for (var k = 0; k < nested.length; k++) {
           results.push(nested[k]);
         }
       }
     }
+
+    // 穿透 iframe
+    var frames = root.querySelectorAll('iframe');
+    for (var f = 0; f < frames.length; f++) {
+      try {
+        var doc = frames[f].contentDocument || frames[f].contentWindow.document;
+        if (doc) {
+          var frameInputs = collectAllInputs(doc);
+          for (var g = 0; g < frameInputs.length; g++) {
+            results.push(frameInputs[g]);
+          }
+        }
+      } catch (e) { /* 跨域 iframe 无法访问 */ }
+    }
+
     return results;
   }
 
+  /**
+   * 启发式评分：判断一个元素是否为弹幕输入框
+   */
+  function scoreInput(candidate) {
+    var el = candidate.el;
+    var score = 0;
+
+    try {
+      var rect = el.getBoundingClientRect();
+      var cs = window.getComputedStyle(el);
+
+      // 不可见元素大幅扣分
+      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) {
+        score -= 200;
+      }
+      // 尺寸太小扣分
+      if (rect.width < 30 || rect.height < 6) {
+        score -= 100;
+      }
+
+      // placeholder 包含弹幕/发送关键词
+      var ph = (el.placeholder || el.getAttribute('placeholder') || '').toLowerCase();
+      if (ph.indexOf('弹幕') !== -1 || ph.indexOf('发送') !== -1) {
+        score += 80;
+      }
+
+      // aria-label
+      var al = (el.getAttribute('aria-label') || '').toLowerCase();
+      if (al.indexOf('弹幕') !== -1 || al.indexOf('发送') !== -1 || al.indexOf('danmaku') !== -1) {
+        score += 40;
+      }
+
+      // 在页面下半部分（聊天区通常在下方）
+      if (rect.top > window.innerHeight * 0.4) {
+        score += 30;
+      }
+
+      // 祖先元素包含聊天关键词
+      var parent = el.parentElement;
+      var depth = 0;
+      while (parent && depth < 8) {
+        var cls = (parent.className || '').toString().toLowerCase();
+        var id = (parent.id || '').toLowerCase();
+        var dm = parent.getAttribute('data-module') || '';
+        if (cls.indexOf('chat') !== -1 || cls.indexOf('danm') !== -1 || cls.indexOf('input') !== -1 ||
+            id.indexOf('chat') !== -1 || id.indexOf('danm') !== -1 ||
+            dm.indexOf('danm') !== -1 || dm.indexOf('chat') !== -1 || dm.indexOf('editor') !== -1) {
+          score += 20;
+          break;
+        }
+        parent = parent.parentElement;
+        depth++;
+      }
+
+      // 如果是 textarea 类型加分（弹幕框多为 textarea）
+      if (el.tagName === 'TEXTAREA') {
+        score += 15;
+      }
+
+      // 可以聚焦
+      if (typeof el.focus === 'function') {
+        score += 5;
+      }
+
+    } catch (e) { /* 某些跨域元素可能报错 */ }
+
+    return score;
+  }
+
   function findDanmakuInput() {
-    // 按优先级排列的选择器，基于 Bilibili 实际 DOM 结构
-    var selectors = [
-      // Bilibili 直播间核心选择器（根据真实 DOM）
-      '#chat-control-panel-vm textarea',
-      '#chat-control-panel-vm [contenteditable="true"]',
-      '.chat-input-ctnr textarea',
-      '.chat-input-ctnr [contenteditable="true"]',
-      '.chat-input textarea',
-      '.chat-input[contenteditable="true"]',
-      '.chat-input > textarea',
-      '.chat-control-panel textarea',
-      '.chat-control-panel [contenteditable="true"]',
-      // 带 placeholder 的 textarea / input
-      'textarea[placeholder*="弹幕"]',
-      'textarea[placeholder*="发送"]',
-      'input[placeholder*="弹幕"]',
-      'input[placeholder*="发送"]',
-      // 常见 class 组合
-      '[class*="chat"] textarea',
-      '[class*="chat"] [contenteditable="true"]',
-      '[class*="danmaku"] textarea',
-      '[class*="danmu"] textarea',
-      // 通用兜底
-      'textarea',
-      'input[type="text"]',
-      '[contenteditable="true"]',
-    ];
+    var candidates = collectAllInputs(document.body);
 
-    // 先尝试普通 DOM 查找
-    for (var i = 0; i < selectors.length; i++) {
-      try {
-        var els = document.querySelectorAll(selectors[i]);
-        for (var j = 0; j < els.length; j++) {
-          if (isVisible(els[j])) {
-            if (CONFIG._debug) console.log(LOG_PREFIX, '找到输入框（普通DOM）：' + selectors[i]);
-            return els[j];
-          }
-        }
-      } catch (e) { /* skip */ }
+    // 打分
+    var best = null;
+    var bestScore = -Infinity;
+
+    for (var i = 0; i < candidates.length; i++) {
+      candidates[i].score = scoreInput(candidates[i]);
+      if (candidates[i].score > bestScore) {
+        bestScore = candidates[i].score;
+        best = candidates[i].el;
+      }
     }
 
-    // Shadow DOM 深度穿透查找
-    for (var k = 0; k < selectors.length; k++) {
-      try {
-        var deepEls = querySelectorAllDeep(document.body, selectors[k]);
-        for (var m = 0; m < deepEls.length; m++) {
-          if (isVisible(deepEls[m])) {
-            if (CONFIG._debug) console.log(LOG_PREFIX, '找到输入框（Shadow DOM）：' + selectors[k]);
-            return deepEls[m];
-          }
+    // 需要正分才认为是有效匹配（排除隐藏/微小的元素）
+    if (bestScore < 0) {
+      if (CONFIG._debug) {
+        console.log(LOG_PREFIX, '未找到有效输入框，候选数：' + candidates.length + '，最高分：' + bestScore);
+        for (var d = 0; d < candidates.length && d < 10; d++) {
+          console.log(LOG_PREFIX, '  候选 ' + d + ': score=' + candidates[d].score,
+            'tag=' + (candidates[d].el.tagName || '?'),
+            'placeholder="' + (candidates[d].el.placeholder || '') + '"',
+            'rect=' + candidates[d].el.getBoundingClientRect().width + 'x' + candidates[d].el.getBoundingClientRect().height);
         }
-      } catch (e) { /* skip */ }
+      }
+      return null;
     }
 
-    return null;
+    if (CONFIG._debug) {
+      console.log(LOG_PREFIX, '共找到 ' + candidates.length + ' 个输入候选，最高分：' + bestScore);
+      console.log(LOG_PREFIX, '选中元素：', best);
+    }
+
+    console.log(LOG_PREFIX, '找到弹幕输入框（评分：' + bestScore + '）');
+    return best;
+  }
+
+  /**
+   * 对外暴露：收集所有候选输入框信息（供 /debug 命令使用）
+   */
+  function dumpInputCandidates() {
+    var candidates = collectAllInputs(document.body);
+    var scored = [];
+    for (var i = 0; i < candidates.length; i++) {
+      var s = scoreInput(candidates[i]);
+      var el = candidates[i].el;
+      scored.push({
+        score: s,
+        tag: el.tagName || '?',
+        id: el.id || '',
+        className: (el.className || '').toString().substring(0, 60),
+        placeholder: el.placeholder || '',
+        contenteditable: el.getAttribute('contenteditable') || '',
+        rect: Math.round(el.getBoundingClientRect().width) + 'x' + Math.round(el.getBoundingClientRect().height),
+        dataModule: el.getAttribute('data-module') || '',
+        visible: el.getBoundingClientRect().width > 0,
+      });
+    }
+    scored.sort(function (a, b) { return b.score - a.score; });
+    console.table(scored.slice(0, 15));
+    return scored;
   }
 
   // ── Event Binding ─────────────────────────────────────────────
@@ -507,6 +589,17 @@
           if (recent.length === 0) {
             UI.showToast('暂无历史弹幕');
           }
+          return;
+        }
+
+        // /debug —— 诊断模式：在控制台打印所有输入候选
+        if (trimmed === '/debug') {
+          e.preventDefault();
+          e.stopPropagation();
+          var scored = dumpInputCandidates();
+          InputAdapter.clear(input);
+          var msg = '已找到 ' + scored.length + ' 个输入候选，最高分 ' + (scored[0] ? scored[0].score : 'N/A') + '，详情请查看控制台 (F12)';
+          UI.showToast(msg);
           return;
         }
 
