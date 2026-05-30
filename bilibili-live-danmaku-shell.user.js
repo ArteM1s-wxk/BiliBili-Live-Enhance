@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili Live Danmaku Shell
 // @namespace    https://github.com/ArteM1s-wxk/BiliBili-Live-Enhance
-// @version      0.1.0
+// @version      0.2.0
 // @description  为 Bilibili 直播间弹幕输入框增加类 Shell 的历史记录与快捷编辑功能
 // @author       ArteM1s-wxk
 // @match        https://live.bilibili.com/*
@@ -19,8 +19,9 @@
 
   const LOG_PREFIX = '[BiliDanmakuShell]';
   const CONFIG = {
-    STORAGE_KEY: 'bili_live_danmaku_shell_history',
+    STORAGE_PREFIX: 'bili_live_danmaku_shell',
     MAX_HISTORY: 100,
+    MAX_PINS: 50,
     HISTORY_PANEL_LIMIT: 10,
     TOAST_DURATION: 2000,
     OBSERVER_DEBOUNCE_MS: 300,
@@ -28,6 +29,23 @@
     POLLING_MAX_ATTEMPTS: 30,
     _debug: false,
   };
+
+  // ── Room ID ────────────────────────────────────────────────────
+
+  function getRoomId() {
+    var parts = window.location.pathname.split('/').filter(Boolean);
+    var last = parts[parts.length - 1];
+    if (/^\d+$/.test(last)) return last;
+    // 也检查倒数第二段（如 /blanc/123456）
+    if (parts.length >= 2 && /^\d+$/.test(parts[parts.length - 2])) {
+      return parts[parts.length - 2];
+    }
+    return '_global';
+  }
+
+  function storageKey(base) {
+    return CONFIG.STORAGE_PREFIX + '_' + base + '_' + getRoomId();
+  }
 
   // ── InputAdapter ──────────────────────────────────────────────
 
@@ -98,7 +116,7 @@
 
     load() {
       try {
-        const raw = GM_getValue(CONFIG.STORAGE_KEY, null);
+        const raw = GM_getValue(storageKey('history'), null);
         if (Array.isArray(raw)) {
           this._history = raw.filter(function (s) { return typeof s === 'string' && s.trim().length > 0; });
         } else {
@@ -114,7 +132,7 @@
 
     persist() {
       try {
-        GM_setValue(CONFIG.STORAGE_KEY, this._history);
+        GM_setValue(storageKey('history'), this._history);
       } catch (e) {
         console.warn(LOG_PREFIX, '保存历史记录失败：', e);
       }
@@ -194,7 +212,7 @@
       this._index = 0;
       this._draft = '';
       try {
-        GM_setValue(CONFIG.STORAGE_KEY, []);
+        GM_setValue(storageKey('history'), []);
       } catch (e) {
         console.warn(LOG_PREFIX, '清空历史记录失败：', e);
       }
@@ -209,9 +227,115 @@
     },
   };
 
+  // ── PinManager ────────────────────────────────────────────────
+
+  const PinManager = {
+    _pins: [],
+
+    load() {
+      try {
+        var raw = GM_getValue(storageKey('pins'), null);
+        if (Array.isArray(raw)) {
+          this._pins = raw.filter(function (s) { return typeof s === 'string' && s.trim().length > 0; });
+        } else {
+          this._pins = [];
+        }
+      } catch (e) {
+        console.warn(LOG_PREFIX, '加载收藏列表失败：', e);
+        this._pins = [];
+      }
+    },
+
+    persist() {
+      try {
+        GM_setValue(storageKey('pins'), this._pins);
+      } catch (e) {
+        console.warn(LOG_PREFIX, '保存收藏列表失败：', e);
+      }
+    },
+
+    add(text) {
+      var t = text.trim();
+      if (!t) return;
+      // 去重
+      for (var i = this._pins.length - 1; i >= 0; i--) {
+        if (this._pins[i] === t) {
+          this._pins.splice(i, 1);
+        }
+      }
+      this._pins.push(t);
+      while (this._pins.length > CONFIG.MAX_PINS) {
+        this._pins.shift();
+      }
+      this.persist();
+    },
+
+    remove(index) {
+      if (index < 0 || index >= this._pins.length) return;
+      this._pins.splice(index, 1);
+      this.persist();
+    },
+
+    moveUp(index) {
+      if (index <= 0 || index >= this._pins.length) return;
+      var item = this._pins[index];
+      this._pins.splice(index, 1);
+      this._pins.splice(index - 1, 0, item);
+      this.persist();
+    },
+
+    moveDown(index) {
+      if (index < 0 || index >= this._pins.length - 1) return;
+      var item = this._pins[index];
+      this._pins.splice(index, 1);
+      this._pins.splice(index + 1, 0, item);
+      this.persist();
+    },
+
+    isPinned(text) {
+      var t = text.trim();
+      for (var i = 0; i < this._pins.length; i++) {
+        if (this._pins[i] === t) return true;
+      }
+      return false;
+    },
+
+    togglePin(text) {
+      var t = text.trim();
+      if (!t) return false;
+      for (var i = this._pins.length - 1; i >= 0; i--) {
+        if (this._pins[i] === t) {
+          this._pins.splice(i, 1);
+          this.persist();
+          return false; // 已取消收藏
+        }
+      }
+      this._pins.push(t);
+      while (this._pins.length > CONFIG.MAX_PINS) {
+        this._pins.shift();
+      }
+      this.persist();
+      return true; // 已收藏
+    },
+
+    getAll() {
+      return this._pins.slice();
+    },
+  };
+
   // ── UI ────────────────────────────────────────────────────────
 
   const UI = {
+    _theme: {
+      panelBg: 'rgba(22, 22, 24, 0.97)',
+      panelBorder: '1px solid rgba(255, 255, 255, 0.08)',
+      textPrimary: '#e8e8e8',
+      textSecondary: '#999',
+      textMuted: '#555',
+      accent: '#00a1d6',
+      starGold: '#f0c040',
+    },
+
     _toastTimer: null,
     _toastEl: null,
 
@@ -228,62 +352,76 @@
       s.setProperty('position', 'fixed', 'important');
       s.setProperty('bottom', '80px', 'important');
       s.setProperty('left', '50%', 'important');
-      s.setProperty('transform', 'translateX(-50%)', 'important');
-      s.setProperty('background-color', 'rgba(0,0,0,0.85)', 'important');
+      s.setProperty('transform', 'translateX(-50%) translateY(8px)', 'important');
+      s.setProperty('background-color', 'rgba(30, 30, 30, 0.92)', 'important');
+      s.setProperty('backdrop-filter', 'blur(12px)', 'important');
+      s.setProperty('-webkit-backdrop-filter', 'blur(12px)', 'important');
       s.setProperty('color', '#fff', 'important');
-      s.setProperty('padding', '8px 20px', 'important');
-      s.setProperty('border-radius', '6px', 'important');
-      s.setProperty('font-size', '14px', 'important');
+      s.setProperty('padding', '10px 24px', 'important');
+      s.setProperty('border-radius', '20px', 'important');
+      s.setProperty('font-size', '13px', 'important');
+      s.setProperty('letter-spacing', '0.3px', 'important');
       s.setProperty('z-index', '2147483647', 'important');
       s.setProperty('pointer-events', 'none', 'important');
-      s.setProperty('transition', 'opacity 0.3s', 'important');
-      s.setProperty('opacity', '1', 'important');
+      s.setProperty('transition', 'opacity 0.25s, transform 0.25s', 'important');
+      s.setProperty('opacity', '0', 'important');
       s.setProperty('white-space', 'nowrap', 'important');
+      s.setProperty('border', '1px solid rgba(255,255,255,0.1)', 'important');
+      s.setProperty('box-shadow', '0 4px 16px rgba(0,0,0,0.4)', 'important');
       document.body.appendChild(el);
+      // 入场动画
+      requestAnimationFrame(function () {
+        el.style.setProperty('opacity', '1', 'important');
+        el.style.setProperty('transform', 'translateX(-50%) translateY(0)', 'important');
+      });
       this._toastEl = el;
       var self = this;
       this._toastTimer = setTimeout(function () {
-        el.style.opacity = '0';
+        el.style.setProperty('opacity', '0', 'important');
+        el.style.setProperty('transform', 'translateX(-50%) translateY(-4px)', 'important');
         setTimeout(function () {
           if (el.parentNode) el.remove();
           if (self._toastEl === el) self._toastEl = null;
-        }, 300);
+        }, 250);
       }, CONFIG.TOAST_DURATION);
     },
 
-    _panelEl: null,
-
-    showHistoryPanel(historyList, input, title) {
-      this.hideHistoryPanel();
-      title = title || '历史弹幕（最近 ' + CONFIG.HISTORY_PANEL_LIMIT + ' 条）';
+    // 创建面板外壳（公用）
+    _createPanelShell(title, closeCallback) {
       var panel = document.createElement('div');
-      panel.className = 'bds-history-panel';
       var s = panel.style;
       s.setProperty('position', 'fixed', 'important');
       s.setProperty('bottom', '60px', 'important');
       s.setProperty('left', '50%', 'important');
       s.setProperty('transform', 'translateX(-50%)', 'important');
-      s.setProperty('background-color', 'rgba(24,24,24,0.97)', 'important');
-      s.setProperty('color', '#eee', 'important');
-      s.setProperty('border-radius', '8px', 'important');
-      s.setProperty('padding', '12px 16px', 'important');
+      s.setProperty('background-color', this._theme.panelBg, 'important');
+      s.setProperty('backdrop-filter', 'blur(20px)', 'important');
+      s.setProperty('-webkit-backdrop-filter', 'blur(20px)', 'important');
+      s.setProperty('color', this._theme.textPrimary, 'important');
+      s.setProperty('border-radius', '12px', 'important');
+      s.setProperty('padding', '16px 20px', 'important');
       s.setProperty('z-index', '2147483646', 'important');
       s.setProperty('min-width', '340px', 'important');
       s.setProperty('max-width', '520px', 'important');
       s.setProperty('max-height', '400px', 'important');
       s.setProperty('overflow-y', 'auto', 'important');
-      s.setProperty('box-shadow', '0 4px 24px rgba(0,0,0,0.6)', 'important');
-      s.setProperty('font-size', '14px', 'important');
+      s.setProperty('box-shadow', '0 8px 32px rgba(0,0,0,0.5), 0 0 0 1px rgba(255,255,255,0.03) inset', 'important');
+      s.setProperty('font-size', '13px', 'important');
       s.setProperty('line-height', '1.6', 'important');
-      s.setProperty('font-family', 'inherit', 'important');
+      s.setProperty('border', this._theme.panelBorder, 'important');
+
+      // 自定义滚动条
+      s.setProperty('scrollbar-width', 'thin', 'important');
+      s.setProperty('scrollbar-color', 'rgba(255,255,255,0.12) transparent', 'important');
 
       var header = document.createElement('div');
       header.textContent = title;
-      header.style.setProperty('font-size', '12px', 'important');
-      header.style.setProperty('color', '#aaa', 'important');
-      header.style.setProperty('margin-bottom', '8px', 'important');
-      header.style.setProperty('border-bottom', '1px solid rgba(255,255,255,0.15)', 'important');
-      header.style.setProperty('padding-bottom', '6px', 'important');
+      header.style.setProperty('font-size', '13px', 'important');
+      header.style.setProperty('font-weight', '500', 'important');
+      header.style.setProperty('color', this._theme.textSecondary, 'important');
+      header.style.setProperty('margin-bottom', '10px', 'important');
+      header.style.setProperty('padding-bottom', '10px', 'important');
+      header.style.setProperty('border-bottom', '1px solid rgba(255,255,255,0.06)', 'important');
       header.style.setProperty('display', 'flex', 'important');
       header.style.setProperty('justify-content', 'space-between', 'important');
       header.style.setProperty('align-items', 'center', 'important');
@@ -291,62 +429,116 @@
       var closeBtn = document.createElement('span');
       closeBtn.textContent = '✕';
       closeBtn.style.setProperty('cursor', 'pointer', 'important');
-      closeBtn.style.setProperty('font-size', '16px', 'important');
-      closeBtn.style.setProperty('color', '#aaa', 'important');
+      closeBtn.style.setProperty('font-size', '18px', 'important');
+      closeBtn.style.setProperty('color', '#666', 'important');
       closeBtn.style.setProperty('padding', '0 4px', 'important');
-      closeBtn.addEventListener('click', function () {
-        UI.hideHistoryPanel();
+      closeBtn.style.setProperty('line-height', '1', 'important');
+      closeBtn.style.setProperty('user-select', 'none', 'important');
+      closeBtn.style.setProperty('transition', 'color 0.15s', 'important');
+      closeBtn.addEventListener('mouseenter', function () {
+        closeBtn.style.setProperty('color', '#ccc', 'important');
       });
+      closeBtn.addEventListener('mouseleave', function () {
+        closeBtn.style.setProperty('color', '#666', 'important');
+      });
+      closeBtn.addEventListener('click', closeCallback);
       header.appendChild(closeBtn);
       panel.appendChild(header);
+
+      var body = document.createElement('div');
+      panel.appendChild(body);
+
+      return { panel: panel, header: header, body: body };
+    },
+
+    _setPanelItemBase(item) {
+      item.style.setProperty('display', 'flex', 'important');
+      item.style.setProperty('align-items', 'center', 'important');
+      item.style.setProperty('padding', '8px 4px', 'important');
+      item.style.setProperty('border-bottom', '1px solid rgba(255,255,255,0.04)', 'important');
+      item.style.setProperty('border-radius', '6px', 'important');
+      item.style.setProperty('transition', 'background-color 0.15s', 'important');
+      item.addEventListener('mouseenter', function () {
+        item.style.setProperty('background-color', 'rgba(255,255,255,0.04)', 'important');
+      });
+      item.addEventListener('mouseleave', function () {
+        item.style.setProperty('background-color', 'transparent', 'important');
+      });
+    },
+
+    _panelEl: null,
+
+    showHistoryPanel(historyList, input, title) {
+      this.hideHistoryPanel();
+      title = title || '历史弹幕（最近 ' + CONFIG.HISTORY_PANEL_LIMIT + ' 条）';
+
+      var shell = this._createPanelShell(title, function () { UI.hideHistoryPanel(); });
+      var panel = shell.panel;
+      var body = shell.body;
 
       if (historyList.length === 0) {
         var emptyEl = document.createElement('div');
         emptyEl.textContent = '暂无历史弹幕';
-        emptyEl.style.setProperty('color', '#aaa', 'important');
+        emptyEl.style.setProperty('color', UI._theme.textSecondary, 'important');
         emptyEl.style.setProperty('text-align', 'center', 'important');
         emptyEl.style.setProperty('padding', '16px 0', 'important');
-        panel.appendChild(emptyEl);
+        body.appendChild(emptyEl);
       } else {
         for (var i = 0; i < historyList.length; i++) {
           (function (text) {
             var item = document.createElement('div');
-            item.style.setProperty('display', 'flex', 'important');
-            item.style.setProperty('align-items', 'baseline', 'important');
-            item.style.setProperty('padding', '6px 0', 'important');
-            item.style.setProperty('cursor', 'pointer', 'important');
-            item.style.setProperty('border-bottom', '1px solid rgba(255,255,255,0.06)', 'important');
-            item.style.setProperty('color', '#e0e0e0', 'important');
+            UI._setPanelItemBase(item);
 
             var num = document.createElement('span');
             num.textContent = (i + 1) + '. ';
-            num.style.setProperty('color', '#888', 'important');
-            num.style.setProperty('font-size', '12px', 'important');
+            num.style.setProperty('color', UI._theme.textMuted, 'important');
+            num.style.setProperty('font-size', '11px', 'important');
             num.style.setProperty('flex-shrink', '0', 'important');
+            num.style.setProperty('min-width', '24px', 'important');
             item.appendChild(num);
 
             var span = document.createElement('span');
             span.textContent = text;
             span.style.setProperty('cursor', 'pointer', 'important');
-            span.style.setProperty('word-break', 'break-all', 'important');
-            span.style.setProperty('color', '#fff', 'important');
-            span.style.setProperty('font-size', '14px', 'important');
+            span.style.setProperty('word-break', 'break-word', 'important');
+            span.style.setProperty('color', UI._theme.textPrimary, 'important');
+            span.style.setProperty('font-size', '13.5px', 'important');
             span.style.setProperty('line-height', '1.5', 'important');
+            span.style.setProperty('flex', '1', 'important');
             item.appendChild(span);
 
-            item.addEventListener('mouseenter', function () {
-              item.style.setProperty('background-color', 'rgba(255,255,255,0.1)', 'important');
+            // 星标按钮
+            var star = document.createElement('span');
+            var isPinned = PinManager.isPinned(text);
+            star.textContent = isPinned ? '★' : '☆';
+            star.style.setProperty('font-size', '16px', 'important');
+            star.style.setProperty('cursor', 'pointer', 'important');
+            star.style.setProperty('padding', '0 6px', 'important');
+            star.style.setProperty('flex-shrink', '0', 'important');
+            star.style.setProperty('color', isPinned ? UI._theme.starGold : UI._theme.textMuted, 'important');
+            star.style.setProperty('transition', 'color 0.2s, transform 0.15s', 'important');
+            star.style.setProperty('user-select', 'none', 'important');
+            star.addEventListener('mouseenter', function () {
+              star.style.setProperty('transform', 'scale(1.2)', 'important');
             });
-            item.addEventListener('mouseleave', function () {
-              item.style.setProperty('background-color', 'transparent', 'important');
+            star.addEventListener('mouseleave', function () {
+              star.style.setProperty('transform', 'scale(1)', 'important');
             });
+            star.addEventListener('click', function (e) {
+              e.stopPropagation();
+              var nowPinned = PinManager.togglePin(text);
+              star.textContent = nowPinned ? '★' : '☆';
+              star.style.setProperty('color', nowPinned ? UI._theme.starGold : UI._theme.textMuted, 'important');
+            });
+            item.appendChild(star);
+
             item.addEventListener('click', function () {
               InputAdapter.setValue(input, text);
               InputAdapter.moveCursorToEnd(input);
               UI.hideHistoryPanel();
               UI.showToast('已填入历史弹幕');
             });
-            panel.appendChild(item);
+            body.appendChild(item);
           })(historyList[i]);
         }
       }
@@ -369,6 +561,146 @@
       if (this._panelEl) {
         this._panelEl.remove();
         this._panelEl = null;
+      }
+    },
+
+    _pinsPanelEl: null,
+
+    showPinsPanel(input) {
+      this.hidePinsPanel();
+      var pins = PinManager.getAll();
+
+      var shell = this._createPanelShell('收藏列表（' + pins.length + ' 条）', function () { UI.hidePinsPanel(); });
+      var panel = shell.panel;
+      var body = shell.body;
+
+      if (pins.length === 0) {
+        var emptyEl = document.createElement('div');
+        emptyEl.textContent = '暂无收藏';
+        emptyEl.style.setProperty('color', UI._theme.textSecondary, 'important');
+        emptyEl.style.setProperty('text-align', 'center', 'important');
+        emptyEl.style.setProperty('padding', '16px 0', 'important');
+        body.appendChild(emptyEl);
+      } else {
+        for (var i = 0; i < pins.length; i++) {
+          (function (index, text) {
+            var item = document.createElement('div');
+            UI._setPanelItemBase(item);
+
+            // 序号 badge
+            var badge = document.createElement('span');
+            badge.textContent = '#' + (index + 1);
+            badge.style.setProperty('flex-shrink', '0', 'important');
+            badge.style.setProperty('margin-right', '8px', 'important');
+            badge.style.setProperty('font-size', '11px', 'important');
+            badge.style.setProperty('font-weight', '600', 'important');
+            badge.style.setProperty('color', UI._theme.accent, 'important');
+            badge.style.setProperty('background', 'rgba(0,161,214,0.12)', 'important');
+            badge.style.setProperty('border-radius', '4px', 'important');
+            badge.style.setProperty('padding', '2px 8px', 'important');
+            badge.style.setProperty('min-width', '30px', 'important');
+            badge.style.setProperty('text-align', 'center', 'important');
+            item.appendChild(badge);
+
+            // 文本
+            var span = document.createElement('span');
+            span.textContent = text;
+            span.style.setProperty('cursor', 'pointer', 'important');
+            span.style.setProperty('word-break', 'break-word', 'important');
+            span.style.setProperty('color', UI._theme.textPrimary, 'important');
+            span.style.setProperty('font-size', '13.5px', 'important');
+            span.style.setProperty('line-height', '1.5', 'important');
+            span.style.setProperty('flex', '1', 'important');
+            span.addEventListener('click', function () {
+              InputAdapter.setValue(input, text);
+              InputAdapter.moveCursorToEnd(input);
+              UI.hidePinsPanel();
+              UI.showToast('已填入收藏弹幕');
+            });
+            item.appendChild(span);
+
+            // 操作按钮
+            var actions = document.createElement('span');
+            actions.style.setProperty('flex-shrink', '0', 'important');
+            actions.style.setProperty('display', 'flex', 'important');
+            actions.style.setProperty('gap', '4px', 'important');
+            actions.style.setProperty('margin-left', '10px', 'important');
+
+            function makeBtn(ch, title) {
+              var btn = document.createElement('span');
+              btn.textContent = ch;
+              btn.title = title;
+              btn.style.setProperty('cursor', 'pointer', 'important');
+              btn.style.setProperty('font-size', '11px', 'important');
+              btn.style.setProperty('color', UI._theme.textSecondary, 'important');
+              btn.style.setProperty('width', '24px', 'important');
+              btn.style.setProperty('height', '24px', 'important');
+              btn.style.setProperty('display', 'inline-flex', 'important');
+              btn.style.setProperty('align-items', 'center', 'important');
+              btn.style.setProperty('justify-content', 'center', 'important');
+              btn.style.setProperty('border-radius', '5px', 'important');
+              btn.style.setProperty('background', 'rgba(255,255,255,0.06)', 'important');
+              btn.style.setProperty('user-select', 'none', 'important');
+              btn.style.setProperty('transition', 'background 0.15s', 'important');
+              btn.addEventListener('mouseenter', function () {
+                btn.style.setProperty('background', 'rgba(255,255,255,0.15)', 'important');
+                btn.style.setProperty('color', '#e0e0e0', 'important');
+              });
+              btn.addEventListener('mouseleave', function () {
+                btn.style.setProperty('background', 'rgba(255,255,255,0.06)', 'important');
+                btn.style.setProperty('color', UI._theme.textSecondary, 'important');
+              });
+              return btn;
+            }
+
+            var upBtn = makeBtn('↑', '上移');
+            upBtn.addEventListener('click', function (e) {
+              e.stopPropagation();
+              PinManager.moveUp(index);
+              UI.showPinsPanel(input);
+            });
+            actions.appendChild(upBtn);
+
+            var downBtn = makeBtn('↓', '下移');
+            downBtn.addEventListener('click', function (e) {
+              e.stopPropagation();
+              PinManager.moveDown(index);
+              UI.showPinsPanel(input);
+            });
+            actions.appendChild(downBtn);
+
+            var delBtn = makeBtn('✕', '删除');
+            delBtn.addEventListener('click', function (e) {
+              e.stopPropagation();
+              PinManager.remove(index);
+              UI.showPinsPanel(input);
+            });
+            actions.appendChild(delBtn);
+
+            item.appendChild(actions);
+            body.appendChild(item);
+          })(i, pins[i]);
+        }
+      }
+
+      var clickOutside = function (e) {
+        if (!panel.contains(e.target)) {
+          UI.hidePinsPanel();
+          document.removeEventListener('click', clickOutside, true);
+        }
+      };
+      setTimeout(function () {
+        document.addEventListener('click', clickOutside, true);
+      }, 0);
+
+      document.body.appendChild(panel);
+      this._pinsPanelEl = panel;
+    },
+
+    hidePinsPanel() {
+      if (this._pinsPanelEl) {
+        this._pinsPanelEl.remove();
+        this._pinsPanelEl = null;
       }
     },
   };
@@ -640,6 +972,29 @@
         return;
       }
 
+      // /pin xxx — 快速收藏
+      var pinMatch = trimmed.match(/^\/pin\s+(.+)/);
+      if (pinMatch) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        var pinContent = pinMatch[1].trim();
+        if (pinContent) {
+          PinManager.add(pinContent);
+          InputAdapter.clear(activeEl);
+          UI.showToast('已收藏：' + pinContent);
+        }
+        return;
+      }
+
+      // /pins — 查看收藏列表
+      if (trimmed === '/pins') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        UI.hidePinsPanel();
+        UI.showPinsPanel(activeEl);
+        return;
+      }
+
       // /his 或 /history
       if (trimmed === '/his' || trimmed === '/history') {
         e.preventDefault();
@@ -677,6 +1032,25 @@
         return;
       }
 
+      // #N 快速发送收藏
+      var hashMatch = trimmed.match(/^#(\d+)$/);
+      if (hashMatch) {
+        var n = parseInt(hashMatch[1], 10);
+        if (n >= 1 && n <= PinManager._pins.length) {
+          var pinContent = PinManager._pins[n - 1];
+          InputAdapter.setValue(activeEl, pinContent);
+          InputAdapter.moveCursorToEnd(activeEl);
+          HistoryManager.save(pinContent);
+          // 不 preventDefault — 让 Bilibili 正常发送
+          return;
+        } else {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          UI.showToast('收藏编号无效：#' + n + '（共 ' + PinManager._pins.length + ' 条）');
+          return;
+        }
+      }
+
       // 普通弹幕：保存历史
       HistoryManager.save(trimmed);
     }
@@ -685,6 +1059,24 @@
   function installKeyHandler() {
     document.addEventListener('keydown', onDocumentKeydown, true);
     console.log(LOG_PREFIX, '文档级键盘监听已安装（capturing 阶段）');
+
+    // 鼠标点击"发送"按钮也保存历史
+    document.addEventListener('mousedown', function (e) {
+      var activeEl = document.activeElement;
+      if (!looksLikeDanmakuInput(activeEl)) return;
+      var text = InputAdapter.getValue(activeEl).trim();
+      if (!text) return;
+      // 空间启发式：点击位置在输入框附近 50px 内
+      var rect = activeEl.getBoundingClientRect();
+      var margin = 50;
+      if (e.clientX >= rect.left - margin &&
+          e.clientX <= rect.right + margin &&
+          e.clientY >= rect.top - margin &&
+          e.clientY <= rect.bottom + margin) {
+        HistoryManager.save(text);
+      }
+    }, true);
+    console.log(LOG_PREFIX, '文档级鼠标监听已安装（capturing 阶段）');
   }
 
   // ── Main ──────────────────────────────────────────────────────
@@ -694,6 +1086,8 @@
     findDanmakuInput: findDanmakuInput,
     dumpInputCandidates: dumpInputCandidates,
     HistoryManager: HistoryManager,
+    PinManager: PinManager,
+    getRoomId: getRoomId,
     get config() { return CONFIG; },
   };
 
@@ -701,8 +1095,9 @@
     try {
       console.log(LOG_PREFIX, 'main() 开始，readyState=' + document.readyState);
       HistoryManager.load();
+      PinManager.load();
       installKeyHandler();
-      console.log(LOG_PREFIX, 'v0.1.0 启动完成，历史 ' + HistoryManager.length + ' 条');
+      console.log(LOG_PREFIX, 'v0.2.0 启动完成，房间 ' + getRoomId() + '，历史 ' + HistoryManager.length + ' 条，收藏 ' + PinManager._pins.length + ' 条');
       UI.showToast('Danmaku Shell 已就绪');
     } catch (e) {
       console.error(LOG_PREFIX, '启动失败：', e);
