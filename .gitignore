@@ -4,3 +4,6 @@ PROJECT_SPEC.md
 test.html
 # personal claude config
 CLAUDE.local.md
+# claude code config (local only, not for repo)
+CLAUDE.md
+.claude/
