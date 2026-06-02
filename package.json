@@ -1,0 +1,29 @@
+{
+  "name": "bilibili-live-enhance",
+  "version": "0.2.0",
+  "description": "为 Bilibili 直播间弹幕输入框增加类 Shell 的历史记录、收藏管理与快捷编辑能力。",
+  "scripts": {
+    "lint": "eslint bilibili-live-danmaku-shell.user.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ArteM1s-wxk/BiliBili-Live-Enhance.git"
+  },
+  "keywords": [
+    "tampermonkey",
+    "userscript",
+    "bilibili",
+    "danmaku"
+  ],
+  "author": "ArteM1s-wxk",
+  "license": "MIT",
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/ArteM1s-wxk/BiliBili-Live-Enhance/issues"
+  },
+  "homepage": "https://github.com/ArteM1s-wxk/BiliBili-Live-Enhance#readme",
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.4.1"
+  }
+}
