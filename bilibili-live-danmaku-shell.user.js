@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Bilibili Live Danmaku Shell
 // @namespace    https://github.com/ArteM1s-wxk/BiliBili-Live-Enhance
-// @version      0.2.4
-// @description  为 Bilibili 直播间弹幕输入框增加类 Shell 的历史记录、搜索翻页与快捷编辑功能
+// @version      0.3.0
+// @description  为 Bilibili 直播间弹幕输入框增加类 Shell 的历史记录、搜索翻页、收藏标签与快捷编辑功能
 // @author       ArteM1s-wxk
 // @match        https://live.bilibili.com/*
 // @grant        GM_getValue
@@ -23,6 +23,9 @@
     // 本地存储的硬上限；面板显示多少由设置里的 historyLimit 决定，互不影响
     MAX_HISTORY: 1000,
     MAX_PINS: 50,
+    MAX_TAGS_PER_PIN: 5,
+    MAX_TAG_LENGTH: 12,
+    MAX_TAGS: 30,
     HISTORY_PANEL_LIMIT: 10,
     TOAST_DURATION: 2000,
     OBSERVER_DEBOUNCE_MS: 300,
@@ -129,7 +132,7 @@
   function buildExportPayload() {
     return {
       app: 'bili-live-danmaku-shell',
-      version: '0.2.4',
+      version: '0.3.0',
       exportedAt: new Date().toISOString(),
       roomId: getRoomId(),
       history: HistoryManager.toExport(),
@@ -698,15 +701,68 @@
   };
 
   // ── PinManager ────────────────────────────────────────────────
+  //
+  // 收藏 = { text, tags[] }。标签是自由文本，只用于筛选，不是必填项；
+  // 同一条弹幕可以存在多个副本（例如挂不同标签），因此不再按文本去重。
 
   const PinManager = {
     _pins: [],
 
+    normalizeEntry(item) {
+      var text = '';
+      var tags = [];
+      if (typeof item === 'string') {
+        text = item.trim();
+      } else if (item && typeof item === 'object') {
+        text = String(item.text || '').trim();
+        var rawTags = Array.isArray(item.tags) ? item.tags : (typeof item.tag === 'string' ? [item.tag] : []);
+        tags = this.cleanTags(rawTags);
+      }
+      return text ? { text: text, tags: tags } : null;
+    },
+
+    cleanTags(list) {
+      var out = [];
+      for (var i = 0; i < list.length; i++) {
+        var t = String(list[i] || '').trim();
+        if (!t || t.length > CONFIG.MAX_TAG_LENGTH || /\s/.test(t)) continue;
+        if (out.indexOf(t) >= 0) continue;
+        out.push(t);
+        if (out.length >= CONFIG.MAX_TAGS_PER_PIN) break;
+      }
+      return out;
+    },
+
+    // 解析用户输入：逗号（半角/全角）分隔，忽略空项与超长/带空白的标签
+    parseTagInput(input) {
+      var parts = String(input || '').split(/[,，]/);
+      var tags = [];
+      var invalid = [];
+      for (var i = 0; i < parts.length; i++) {
+        var t = parts[i].trim();
+        if (!t) continue;
+        if (t.length > CONFIG.MAX_TAG_LENGTH || /\s/.test(t)) {
+          invalid.push(t);
+          continue;
+        }
+        if (tags.indexOf(t) < 0) tags.push(t);
+      }
+      return { tags: tags, invalid: invalid };
+    },
+
     load() {
+      var changed = false;
       try {
         var raw = GM_getValue(storageKey('pins'), null);
         if (Array.isArray(raw)) {
-          this._pins = raw.filter(function (s) { return typeof s === 'string' && s.trim().length > 0; });
+          var normalized = [];
+          for (var i = 0; i < raw.length; i++) {
+            var entry = this.normalizeEntry(raw[i]);
+            if (entry) normalized.push(entry);
+          }
+          while (normalized.length > CONFIG.MAX_PINS) normalized.shift();
+          changed = JSON.stringify(raw) !== JSON.stringify(normalized);
+          this._pins = normalized;
         } else {
           this._pins = [];
         }
@@ -714,6 +770,7 @@
         console.warn(LOG_PREFIX, '加载收藏列表失败：', e);
         this._pins = [];
       }
+      if (changed) this.persist();
     },
 
     persist() {
@@ -724,94 +781,197 @@
       }
     },
 
+    // 收藏时一律进入“未标记”；完全相同文本且未标记的条目已存在时不再重复添加
     add(text) {
-      var t = text.trim();
-      if (!t) return;
-      // 去重
-      for (var i = this._pins.length - 1; i >= 0; i--) {
-        if (this._pins[i] === t) {
-          this._pins.splice(i, 1);
+      var t = String(text || '').trim();
+      if (!t) return { ok: false, reason: '内容为空' };
+      for (var i = 0; i < this._pins.length; i++) {
+        if (this._pins[i].text === t && this._pins[i].tags.length === 0) {
+          return { ok: false, reason: '已在收藏中（未标记）' };
         }
       }
-      this._pins.push(t);
-      while (this._pins.length > CONFIG.MAX_PINS) {
-        this._pins.shift();
-      }
+      this._pins.push({ text: t, tags: [] });
+      while (this._pins.length > CONFIG.MAX_PINS) this._pins.shift();
       this.persist();
+      return { ok: true };
     },
 
     remove(index) {
-      if (index < 0 || index >= this._pins.length) return;
+      if (index < 0 || index >= this._pins.length) return false;
       this._pins.splice(index, 1);
       this.persist();
+      return true;
     },
 
-    moveUp(index) {
-      if (index <= 0 || index >= this._pins.length) return;
-      var item = this._pins[index];
-      this._pins.splice(index, 1);
-      this._pins.splice(index - 1, 0, item);
+    swap(i, j) {
+      if (i < 0 || j < 0 || i >= this._pins.length || j >= this._pins.length || i === j) return false;
+      var tmp = this._pins[i];
+      this._pins[i] = this._pins[j];
+      this._pins[j] = tmp;
       this.persist();
+      return true;
     },
 
-    moveDown(index) {
-      if (index < 0 || index >= this._pins.length - 1) return;
-      var item = this._pins[index];
-      this._pins.splice(index, 1);
-      this._pins.splice(index + 1, 0, item);
-      this.persist();
-    },
+    moveUp(index) { return this.swap(index, index - 1); },
+
+    moveDown(index) { return this.swap(index, index + 1); },
 
     isPinned(text) {
-      var t = text.trim();
+      var t = String(text || '').trim();
       for (var i = 0; i < this._pins.length; i++) {
-        if (this._pins[i] === t) return true;
+        if (this._pins[i].text === t) return true;
       }
       return false;
     },
 
+    // 同文本可能有多个副本：取消收藏时全部删除，避免“取消后还剩一条”
     togglePin(text) {
-      var t = text.trim();
-      if (!t) return false;
+      var t = String(text || '').trim();
+      if (!t) return { pinned: false, removed: 0 };
+      var removed = 0;
       for (var i = this._pins.length - 1; i >= 0; i--) {
-        if (this._pins[i] === t) {
+        if (this._pins[i].text === t) {
           this._pins.splice(i, 1);
-          this.persist();
-          return false; // 已取消收藏
+          removed++;
         }
       }
-      this._pins.push(t);
-      while (this._pins.length > CONFIG.MAX_PINS) {
-        this._pins.shift();
+      if (removed > 0) {
+        this.persist();
+        return { pinned: false, removed: removed };
       }
-      this.persist();
-      return true; // 已收藏
+      var res = this.add(t);
+      return { pinned: res.ok, removed: 0 };
     },
 
     getAll() {
-      return this._pins.slice();
+      return this._pins.map(function (p) { return { text: p.text, tags: p.tags.slice() }; });
+    },
+
+    _distinctTags() {
+      var order = [];
+      for (var i = 0; i < this._pins.length; i++) {
+        for (var j = 0; j < this._pins[i].tags.length; j++) {
+          if (order.indexOf(this._pins[i].tags[j]) < 0) order.push(this._pins[i].tags[j]);
+        }
+      }
+      return order;
+    },
+
+    tagStats() {
+      var order = [];
+      var counts = {};
+      for (var i = 0; i < this._pins.length; i++) {
+        for (var j = 0; j < this._pins[i].tags.length; j++) {
+          var t = this._pins[i].tags[j];
+          if (!(t in counts)) { counts[t] = 0; order.push(t); }
+          counts[t]++;
+        }
+      }
+      return order.map(function (t) { return { tag: t, count: counts[t] }; });
+    },
+
+    untaggedCount() {
+      var n = 0;
+      for (var i = 0; i < this._pins.length; i++) {
+        if (this._pins[i].tags.length === 0) n++;
+      }
+      return n;
+    },
+
+    setTags(index, tags) {
+      if (index < 0 || index >= this._pins.length) return { ok: false, reason: '收藏不存在' };
+      var cleaned = this.cleanTags(tags || []);
+      var distinct = this._distinctTags();
+      for (var i = 0; i < cleaned.length; i++) {
+        if (this._pins[index].tags.indexOf(cleaned[i]) < 0 &&
+            distinct.indexOf(cleaned[i]) < 0 &&
+            distinct.length >= CONFIG.MAX_TAGS) {
+          return { ok: false, reason: '标签总数已达上限（' + CONFIG.MAX_TAGS + ' 个）' };
+        }
+      }
+      this._pins[index].tags = cleaned;
+      this.persist();
+      return { ok: true };
+    },
+
+    addTags(index, tags) {
+      if (index < 0 || index >= this._pins.length) return { ok: false, reason: '收藏不存在' };
+      var current = this._pins[index].tags;
+      var merged = current.slice();
+      for (var i = 0; i < tags.length; i++) {
+        if (merged.indexOf(tags[i]) < 0) merged.push(tags[i]);
+      }
+      if (merged.length > CONFIG.MAX_TAGS_PER_PIN) {
+        return { ok: false, reason: '每条收藏最多 ' + CONFIG.MAX_TAGS_PER_PIN + ' 个标签' };
+      }
+      return this.setTags(index, merged);
+    },
+
+    removeTag(index, tag) {
+      if (index < 0 || index >= this._pins.length) return false;
+      var tags = this._pins[index].tags;
+      var at = tags.indexOf(tag);
+      if (at < 0) return false;
+      tags.splice(at, 1);
+      this.persist();
+      return true;
+    },
+
+    renameTag(oldTag, newTag) {
+      var next = String(newTag || '').trim();
+      if (!next) return { ok: false, reason: '标签名不能为空' };
+      if (next.length > CONFIG.MAX_TAG_LENGTH || /\s/.test(next)) {
+        return { ok: false, reason: '标签需为 1–' + CONFIG.MAX_TAG_LENGTH + ' 个字符且不含空格' };
+      }
+      if (next === oldTag) return { ok: true, changed: 0 };
+      var distinct = this._distinctTags();
+      if (distinct.indexOf(next) < 0 && distinct.length >= CONFIG.MAX_TAGS) {
+        return { ok: false, reason: '标签总数已达上限（' + CONFIG.MAX_TAGS + ' 个）' };
+      }
+      var changed = 0;
+      for (var i = 0; i < this._pins.length; i++) {
+        var tags = this._pins[i].tags;
+        var at = tags.indexOf(oldTag);
+        if (at < 0) continue;
+        if (tags.indexOf(next) >= 0) {
+          tags.splice(at, 1);
+        } else {
+          tags[at] = next;
+        }
+        changed++;
+      }
+      if (changed > 0) this.persist();
+      return { ok: true, changed: changed };
     },
 
     toExport() {
-      return this._pins.slice();
+      return this._pins.map(function (p) { return { text: p.text, tags: p.tags.slice() }; });
     },
 
-    // 导入合并：按文本去重，超出上限时丢弃最早的收藏；返回新增条数
+    // 导入合并：按“文本 + 标签集合”去重，超出上限时丢弃最早的收藏
     mergePins(list) {
       if (!Array.isArray(list)) return 0;
+      var existing = {};
+      for (var i = 0; i < this._pins.length; i++) {
+        existing[this._pinKey(this._pins[i])] = true;
+      }
       var added = 0;
-      for (var i = 0; i < list.length; i++) {
-        if (typeof list[i] !== 'string') continue;
-        var t = list[i].trim();
-        if (!t || this.isPinned(t)) continue;
-        this._pins.push(t);
+      for (var j = 0; j < list.length; j++) {
+        var entry = this.normalizeEntry(list[j]);
+        if (!entry) continue;
+        var key = this._pinKey(entry);
+        if (existing[key]) continue;
+        existing[key] = true;
+        this._pins.push(entry);
         added++;
       }
-      while (this._pins.length > CONFIG.MAX_PINS) {
-        this._pins.shift();
-      }
+      while (this._pins.length > CONFIG.MAX_PINS) this._pins.shift();
       this.persist();
       return added;
+    },
+
+    _pinKey(entry) {
+      return entry.text + '\u0000' + entry.tags.slice().sort().join('\u0001');
     },
   };
 
@@ -895,7 +1055,7 @@
       s.setProperty('z-index', '2147483646', 'important');
       s.setProperty('min-width', '340px', 'important');
       s.setProperty('max-width', '520px', 'important');
-      s.setProperty('max-height', '400px', 'important');
+      s.setProperty('max-height', 'min(560px, calc(100vh - 140px))', 'important');
       s.setProperty('overflow-y', 'auto', 'important');
       s.setProperty('box-shadow', '0 8px 32px rgba(0,0,0,0.5), 0 0 0 1px rgba(255,255,255,0.03) inset', 'important');
       s.setProperty('font-size', '13px', 'important');
@@ -1224,9 +1384,16 @@
               });
               star.addEventListener('click', function (e) {
                 e.stopPropagation();
-                var nowPinned = PinManager.togglePin(text);
-                star.textContent = nowPinned ? '★' : '☆';
-                star.style.setProperty('color', nowPinned ? UI._theme.starGold : UI._theme.textMuted, 'important');
+                var res = PinManager.togglePin(text);
+                star.textContent = res.pinned ? '★' : '☆';
+                star.style.setProperty('color', res.pinned ? UI._theme.starGold : UI._theme.textMuted, 'important');
+                if (res.pinned) {
+                  UI.showToast('已收藏');
+                } else if (res.removed > 1) {
+                  UI.showToast('已取消收藏（' + res.removed + ' 条副本）');
+                } else if (res.removed === 1) {
+                  UI.showToast('已取消收藏');
+                }
               });
               item.appendChild(star);
 
@@ -1317,16 +1484,24 @@
     showPinsPanel(input) {
       this.hideAllPanels();
       var self = this;
-      var state = { query: '' };
+      var state = { query: '', tagFilter: null, editor: null, focusEditor: false };
+      var editorInputEl = null;
 
       var shell = this._createPanelShell('收藏列表',
         function () { UI.hidePinsPanel(); },
-        '输入搜索 · ↑↓ 选择 · Enter 填入 · Esc 关闭');
+        '搜索/标签筛选 · ↑↓ 选择 · ←→ 切换标签 · Enter 填入 · Esc 关闭');
       var panel = shell.panel;
       var body = shell.body;
 
-      var search = this._makeSearchInput('搜索收藏…');
+      var search = this._makeSearchInput('搜索弹幕或标签…');
       body.appendChild(search);
+
+      var chipsEl = document.createElement('div');
+      chipsEl.style.setProperty('display', 'flex', 'important');
+      chipsEl.style.setProperty('flex-wrap', 'wrap', 'important');
+      chipsEl.style.setProperty('gap', '6px', 'important');
+      chipsEl.style.setProperty('margin-bottom', '8px', 'important');
+      body.appendChild(chipsEl);
 
       var listEl = document.createElement('div');
       body.appendChild(listEl);
@@ -1339,6 +1514,8 @@
       body.appendChild(countEl);
 
       function afterMutation() {
+        state.editor = null;
+        state.focusEditor = false;
         render();
         try {
           search.focus({ preventScroll: true });
@@ -1347,14 +1524,282 @@
         }
       }
 
+      function makeChip(label, selected, onClick) {
+        var chip = document.createElement('div');
+        chip.style.setProperty('display', 'inline-flex', 'important');
+        chip.style.setProperty('align-items', 'center', 'important');
+        chip.style.setProperty('gap', '4px', 'important');
+        chip.style.setProperty('padding', '3px 8px', 'important');
+        chip.style.setProperty('border-radius', '10px', 'important');
+        chip.style.setProperty('font-size', '11.5px', 'important');
+        chip.style.setProperty('cursor', 'pointer', 'important');
+        chip.style.setProperty('user-select', 'none', 'important');
+        chip.style.setProperty('white-space', 'nowrap', 'important');
+        chip.style.setProperty('background', selected ? 'rgba(0,161,214,0.85)' : 'rgba(255,255,255,0.08)', 'important');
+        chip.style.setProperty('color', selected ? '#101010' : UI._theme.textSecondary, 'important');
+        var text = document.createElement('span');
+        text.textContent = label;
+        text.addEventListener('click', function (e) {
+          e.stopPropagation();
+          onClick();
+        });
+        chip.appendChild(text);
+        return chip;
+      }
+
+      function inlineInput(placeholder) {
+        var inp = document.createElement('input');
+        inp.type = 'text';
+        inp.placeholder = placeholder || '';
+        // 内联输入框自己处理 Enter/Esc/方向键，避免被面板级快捷键抢走
+        inp.setAttribute('data-bds-inline-input', '1');
+        inp.style.setProperty('width', '110px', 'important');
+        inp.style.setProperty('box-sizing', 'border-box', 'important');
+        inp.style.setProperty('padding', '2px 6px', 'important');
+        inp.style.setProperty('border', '1px solid rgba(0,161,214,0.5)', 'important');
+        inp.style.setProperty('border-radius', '5px', 'important');
+        inp.style.setProperty('background', 'rgba(0,0,0,0.35)', 'important');
+        inp.style.setProperty('color', UI._theme.textPrimary, 'important');
+        inp.style.setProperty('font-size', '11.5px', 'important');
+        inp.style.setProperty('outline', 'none', 'important');
+        return inp;
+      }
+
+      function startRename(chip, oldTag) {
+        chip.textContent = '';
+        chip.style.setProperty('background', 'rgba(255,255,255,0.08)', 'important');
+        var inp = inlineInput('新标签名');
+        inp.value = oldTag;
+        inp.maxLength = CONFIG.MAX_TAG_LENGTH;
+        inp.style.setProperty('width', '86px', 'important');
+        inp.addEventListener('keydown', function (ev) {
+          ev.stopPropagation();
+          if (ev.key === 'Enter') {
+            ev.preventDefault();
+            var res = PinManager.renameTag(oldTag, inp.value.trim());
+            if (!res.ok) {
+              UI.showToast(res.reason);
+              return;
+            }
+            if (state.tagFilter === oldTag) state.tagFilter = inp.value.trim() || null;
+            if (res.changed > 0) UI.showToast('已重命名 ' + res.changed + ' 条收藏的标签');
+            render();
+          } else if (ev.key === 'Escape') {
+            ev.preventDefault();
+            render();
+          }
+        });
+        chip.appendChild(inp);
+        try { inp.focus({ preventScroll: true }); } catch (e) { inp.focus(); }
+        inp.select();
+      }
+
+      function focusEditorInput() {
+        if (!editorInputEl) return;
+        try { editorInputEl.focus({ preventScroll: true }); } catch (e) { editorInputEl.focus(); }
+      }
+
+      function closeTagEditor(refocusSearch) {
+        state.editor = null;
+        state.focusEditor = false;
+        render();
+        if (refocusSearch) {
+          try { search.focus({ preventScroll: true }); } catch (e) { search.focus(); }
+        }
+      }
+
+      function openTagEditor(index) {
+        state.editor = index;
+        state.focusEditor = true;
+        render();
+      }
+
+      function addTagFromEditor(entry, tag) {
+        var res = PinManager.addTags(entry.index, [tag]);
+        if (!res.ok) {
+          UI.showToast(res.reason);
+          return;
+        }
+        state.focusEditor = true;
+        render();
+      }
+
+      function commitEditorInput(entry, inp) {
+        var parsed = PinManager.parseTagInput(inp.value);
+        if (parsed.invalid.length > 0) {
+          UI.showToast('标签需为 1–' + CONFIG.MAX_TAG_LENGTH + ' 个字符且不含空格');
+        }
+        if (parsed.tags.length === 0) {
+          if (parsed.invalid.length === 0) closeTagEditor(true);
+          return;
+        }
+        var res = PinManager.addTags(entry.index, parsed.tags);
+        if (!res.ok) {
+          UI.showToast(res.reason);
+          return;
+        }
+        state.focusEditor = true;
+        render();
+      }
+
+      function buildTagEditor(entry) {
+        editorInputEl = null;
+        var box = document.createElement('div');
+        box.style.setProperty('display', 'flex', 'important');
+        box.style.setProperty('flex-direction', 'column', 'important');
+        box.style.setProperty('gap', '5px', 'important');
+        box.style.setProperty('margin', '4px 0 0 38px', 'important');
+        box.style.setProperty('padding', '6px 8px', 'important');
+        box.style.setProperty('border-radius', '6px', 'important');
+        box.style.setProperty('background', 'rgba(0,0,0,0.22)', 'important');
+        box.style.setProperty('border', '1px solid rgba(255,255,255,0.08)', 'important');
+
+        var title = document.createElement('div');
+        title.style.setProperty('font-size', '10.5px', 'important');
+        title.style.setProperty('color', UI._theme.textMuted, 'important');
+        if (entry.tags.length >= CONFIG.MAX_TAGS_PER_PIN) {
+          title.textContent = '已达到 ' + CONFIG.MAX_TAGS_PER_PIN + ' 个标签上限，移除一个后可继续添加。';
+          box.appendChild(title);
+          return box;
+        }
+        title.textContent = '已有标签（点击添加）：';
+        box.appendChild(title);
+
+        var avail = [];
+        var stats = PinManager.tagStats();
+        for (var i = 0; i < stats.length; i++) {
+          if (entry.tags.indexOf(stats[i].tag) < 0) avail.push(stats[i].tag);
+        }
+        var wrap = document.createElement('div');
+        wrap.style.setProperty('display', 'flex', 'important');
+        wrap.style.setProperty('flex-wrap', 'wrap', 'important');
+        wrap.style.setProperty('gap', '4px', 'important');
+        if (avail.length === 0) {
+          var none = document.createElement('span');
+          none.textContent = '还没有其他标签，输入新标签即可创建。';
+          none.style.setProperty('font-size', '10.5px', 'important');
+          none.style.setProperty('color', UI._theme.textSecondary, 'important');
+          wrap.appendChild(none);
+        } else {
+          for (var j = 0; j < avail.length; j++) {
+            (function (tag) {
+              var chip = document.createElement('span');
+              chip.textContent = tag;
+              chip.style.setProperty('padding', '1px 6px', 'important');
+              chip.style.setProperty('border-radius', '8px', 'important');
+              chip.style.setProperty('font-size', '10.5px', 'important');
+              chip.style.setProperty('cursor', 'pointer', 'important');
+              chip.style.setProperty('border', '1px dashed rgba(0,161,214,0.45)', 'important');
+              chip.style.setProperty('color', UI._theme.accent, 'important');
+              chip.addEventListener('click', function (e) {
+                e.stopPropagation();
+                addTagFromEditor(entry, tag);
+              });
+              wrap.appendChild(chip);
+            })(avail[j]);
+          }
+        }
+        box.appendChild(wrap);
+
+        var inputRow = document.createElement('div');
+        inputRow.style.setProperty('display', 'flex', 'important');
+        inputRow.style.setProperty('align-items', 'center', 'important');
+        inputRow.style.setProperty('gap', '6px', 'important');
+
+        var inp = inlineInput('输入新标签，逗号分隔，回车添加');
+        inp.setAttribute('data-bds-tag-editor', '1');
+        inp.style.setProperty('flex', '1', 'important');
+        inp.style.setProperty('width', 'auto', 'important');
+        editorInputEl = inp;
+        inp.addEventListener('keydown', function (ev) {
+          ev.stopPropagation();
+          if (ev.key === 'Enter') {
+            ev.preventDefault();
+            commitEditorInput(entry, inp);
+          } else if (ev.key === 'Escape') {
+            ev.preventDefault();
+            closeTagEditor(true);
+          }
+        });
+        inputRow.appendChild(inp);
+
+        var done = document.createElement('span');
+        done.textContent = '完成';
+        done.style.setProperty('cursor', 'pointer', 'important');
+        done.style.setProperty('font-size', '11px', 'important');
+        done.style.setProperty('color', UI._theme.accent, 'important');
+        done.style.setProperty('padding', '2px 6px', 'important');
+        done.addEventListener('click', function (e) {
+          e.stopPropagation();
+          closeTagEditor(true);
+        });
+        inputRow.appendChild(done);
+        box.appendChild(inputRow);
+        return box;
+      }
+
       function render() {
         var pins = PinManager.getAll();
+        var stats = PinManager.tagStats();
+        var untagged = PinManager.untaggedCount();
+        var tagNames = stats.map(function (s) { return s.tag; });
+
+        // 当前选中的标签被重命名/删除后回退到“全部”
+        if (state.tagFilter !== null && state.tagFilter !== '' && tagNames.indexOf(state.tagFilter) < 0) {
+          state.tagFilter = null;
+        }
+
+        while (chipsEl.firstChild) chipsEl.removeChild(chipsEl.firstChild);
+        chipsEl.appendChild(makeChip('全部 (' + pins.length + ')', state.tagFilter === null, function () {
+          state.tagFilter = null;
+          state.editor = null;
+          render();
+        }));
+        chipsEl.appendChild(makeChip('未标记 (' + untagged + ')', state.tagFilter === '', function () {
+          state.tagFilter = '';
+          state.editor = null;
+          render();
+        }));
+        for (var s = 0; s < stats.length; s++) {
+          (function (item) {
+            var chip = makeChip(item.tag + ' (' + item.count + ')', state.tagFilter === item.tag, function () {
+              state.tagFilter = item.tag;
+              state.editor = null;
+              render();
+            });
+            var edit = document.createElement('span');
+            edit.textContent = '✎';
+            edit.title = '重命名标签';
+            edit.style.setProperty('font-size', '10px', 'important');
+            edit.style.setProperty('opacity', '0.7', 'important');
+            edit.addEventListener('click', function (e) {
+              e.stopPropagation();
+              startRename(chip, item.tag);
+            });
+            chip.appendChild(edit);
+            chipsEl.appendChild(chip);
+          })(stats[s]);
+        }
+
         var q = state.query.trim().toLowerCase();
         var entries = [];
         for (var i = 0; i < pins.length; i++) {
-          if (!q || pins[i].toLowerCase().indexOf(q) !== -1) {
-            entries.push({ index: i, text: pins[i] });
+          var pin = pins[i];
+          if (state.tagFilter === '') {
+            if (pin.tags.length !== 0) continue;
+          } else if (state.tagFilter !== null) {
+            if (pin.tags.indexOf(state.tagFilter) < 0) continue;
           }
+          if (q) {
+            var hit = pin.text.toLowerCase().indexOf(q) !== -1;
+            if (!hit) {
+              for (var t = 0; t < pin.tags.length; t++) {
+                if (pin.tags[t].toLowerCase().indexOf(q) !== -1) { hit = true; break; }
+              }
+            }
+            if (!hit) continue;
+          }
+          entries.push({ index: i, text: pin.text, tags: pin.tags });
         }
 
         while (listEl.firstChild) listEl.removeChild(listEl.firstChild);
@@ -1376,9 +1821,12 @@
           listEl.appendChild(noMatchEl);
         } else {
           for (var j = 0; j < entries.length; j++) {
-            (function (entry) {
+            (function (entry, pos) {
               var item = document.createElement('div');
               UI._setPanelItemBase(item);
+              item.style.setProperty('flex-direction', 'column', 'important');
+              item.style.setProperty('align-items', 'stretch', 'important');
+              item.style.setProperty('gap', '4px', 'important');
 
               var applyPinItem = function () {
                 InputAdapter.setValue(input, entry.text);
@@ -1386,6 +1834,11 @@
                 UI.hidePinsPanel();
                 UI.showToast('已填入收藏弹幕');
               };
+
+              var line = document.createElement('div');
+              line.style.setProperty('display', 'flex', 'important');
+              line.style.setProperty('align-items', 'center', 'important');
+              item.appendChild(line);
 
               var badge = document.createElement('span');
               badge.textContent = '#' + (entry.index + 1);
@@ -1399,7 +1852,7 @@
               badge.style.setProperty('padding', '2px 8px', 'important');
               badge.style.setProperty('min-width', '30px', 'important');
               badge.style.setProperty('text-align', 'center', 'important');
-              item.appendChild(badge);
+              line.appendChild(badge);
 
               var span = document.createElement('span');
               span.textContent = entry.text;
@@ -1410,7 +1863,7 @@
               span.style.setProperty('line-height', '1.5', 'important');
               span.style.setProperty('flex', '1', 'important');
               span.addEventListener('click', applyPinItem);
-              item.appendChild(span);
+              line.appendChild(span);
 
               var actions = document.createElement('span');
               actions.style.setProperty('flex-shrink', '0', 'important');
@@ -1446,22 +1899,32 @@
               }
 
               var upBtn = makeBtn('↑', '上移');
-              upBtn.addEventListener('click', function (e) {
-                e.stopPropagation();
-                PinManager.moveUp(entry.index);
-                afterMutation();
-              });
+              if (pos === 0) {
+                upBtn.style.setProperty('opacity', '0.3', 'important');
+                upBtn.style.setProperty('cursor', 'default', 'important');
+              } else {
+                upBtn.addEventListener('click', function (e) {
+                  e.stopPropagation();
+                  PinManager.swap(entries[pos].index, entries[pos - 1].index);
+                  afterMutation();
+                });
+              }
               actions.appendChild(upBtn);
 
               var downBtn = makeBtn('↓', '下移');
-              downBtn.addEventListener('click', function (e) {
-                e.stopPropagation();
-                PinManager.moveDown(entry.index);
-                afterMutation();
-              });
+              if (pos === entries.length - 1) {
+                downBtn.style.setProperty('opacity', '0.3', 'important');
+                downBtn.style.setProperty('cursor', 'default', 'important');
+              } else {
+                downBtn.addEventListener('click', function (e) {
+                  e.stopPropagation();
+                  PinManager.swap(entries[pos].index, entries[pos + 1].index);
+                  afterMutation();
+                });
+              }
               actions.appendChild(downBtn);
 
-              var delBtn = makeBtn('✕', '删除');
+              var delBtn = makeBtn('✕', '删除这条收藏');
               delBtn.addEventListener('click', function (e) {
                 e.stopPropagation();
                 PinManager.remove(entry.index);
@@ -1469,23 +1932,117 @@
               });
               actions.appendChild(delBtn);
 
-              item.appendChild(actions);
+              line.appendChild(actions);
+
+              var tagsWrap = document.createElement('div');
+              tagsWrap.style.setProperty('display', 'flex', 'important');
+              tagsWrap.style.setProperty('flex-wrap', 'wrap', 'important');
+              tagsWrap.style.setProperty('align-items', 'center', 'important');
+              tagsWrap.style.setProperty('gap', '4px', 'important');
+              tagsWrap.style.setProperty('padding-left', '38px', 'important');
+
+              for (var k = 0; k < entry.tags.length; k++) {
+                (function (tag) {
+                  var pill = document.createElement('span');
+                  pill.style.setProperty('display', 'inline-flex', 'important');
+                  pill.style.setProperty('align-items', 'center', 'important');
+                  pill.style.setProperty('gap', '3px', 'important');
+                  pill.style.setProperty('padding', '1px 6px', 'important');
+                  pill.style.setProperty('border-radius', '8px', 'important');
+                  pill.style.setProperty('font-size', '10.5px', 'important');
+                  pill.style.setProperty('background', 'rgba(0,161,214,0.12)', 'important');
+                  pill.style.setProperty('border', '1px solid rgba(0,161,214,0.25)', 'important');
+                  pill.style.setProperty('color', UI._theme.accent, 'important');
+
+                  var label = document.createElement('span');
+                  label.textContent = tag;
+                  label.style.setProperty('cursor', 'pointer', 'important');
+                  label.title = '筛选这个标签';
+                  label.addEventListener('click', function (e) {
+                    e.stopPropagation();
+                    state.tagFilter = tag;
+                    state.editor = null;
+                    render();
+                  });
+                  pill.appendChild(label);
+
+                  var x = document.createElement('span');
+                  x.textContent = '×';
+                  x.title = '从这条收藏移除标签';
+                  x.style.setProperty('cursor', 'pointer', 'important');
+                  x.style.setProperty('opacity', '0.7', 'important');
+                  x.addEventListener('click', function (e) {
+                    e.stopPropagation();
+                    PinManager.removeTag(entry.index, tag);
+                    afterMutation();
+                  });
+                  pill.appendChild(x);
+                  tagsWrap.appendChild(pill);
+                })(entry.tags[k]);
+              }
+
+              if (entry.tags.length < CONFIG.MAX_TAGS_PER_PIN && state.editor !== entry.index) {
+                var addTag = document.createElement('span');
+                addTag.textContent = '＋标签';
+                addTag.title = '给这条收藏添加标签（可从已有标签中选择）';
+                addTag.style.setProperty('cursor', 'pointer', 'important');
+                addTag.style.setProperty('font-size', '10.5px', 'important');
+                addTag.style.setProperty('color', UI._theme.textMuted, 'important');
+                addTag.style.setProperty('padding', '1px 6px', 'important');
+                addTag.style.setProperty('border', '1px dashed rgba(255,255,255,0.2)', 'important');
+                addTag.style.setProperty('border-radius', '8px', 'important');
+                addTag.addEventListener('click', function (e) {
+                  e.stopPropagation();
+                  openTagEditor(entry.index);
+                });
+                tagsWrap.appendChild(addTag);
+              }
+
+              item.appendChild(tagsWrap);
+              if (state.editor === entry.index) {
+                item.appendChild(buildTagEditor(entry));
+              }
               navItems.push({ el: item, apply: applyPinItem });
               listEl.appendChild(item);
-            })(entries[j]);
+            })(entries[j], j);
           }
         }
 
         self._setNav(navItems);
-        countEl.textContent = q
-          ? '匹配 ' + entries.length + ' / ' + pins.length + ' 条'
-          : '共 ' + pins.length + ' 条';
+        var countText;
+        if (state.tagFilter === '') {
+          countText = '「未标记」' + entries.length + ' 条';
+        } else if (state.tagFilter !== null) {
+          countText = '「' + state.tagFilter + '」' + entries.length + ' 条';
+        } else {
+          countText = q ? '匹配 ' + entries.length + ' / ' + pins.length + ' 条' : '共 ' + pins.length + ' 条';
+        }
+        countEl.textContent = countText;
+
+        if (state.focusEditor) {
+          state.focusEditor = false;
+          focusEditorInput();
+        }
       }
 
       search.addEventListener('input', function () {
         state.query = search.value;
+        state.editor = null;
         render();
       });
+
+      // 搜索框为空时 ←/→ 在“全部/未标记/各标签”之间切换
+      panel._bdsFlipTag = function (delta) {
+        var filters = [null, ''];
+        var stats = PinManager.tagStats();
+        for (var i = 0; i < stats.length; i++) filters.push(stats[i].tag);
+        var at = filters.indexOf(state.tagFilter);
+        if (at < 0) at = 0;
+        var next = (at + delta + filters.length) % filters.length;
+        state.tagFilter = filters[next];
+        state.editor = null;
+        render();
+      };
 
       render();
       document.body.appendChild(panel);
@@ -1525,8 +2082,8 @@
       var body = shell.body;
       var rows = [
         ['/his', '查看历史（支持搜索、翻页）'],
-        ['/pins', '查看收藏列表'],
-        ['/pin 内容', '收藏一条弹幕'],
+        ['/pins', '收藏列表（搜索、标签筛选、管理标签）'],
+        ['/pin 内容', '收藏一条弹幕（之后再打标签）'],
         ['#N', '发送第 N 条收藏（如 #1）'],
         ['!关键词', '打开历史并搜索关键词'],
         ['//文本', '发送以 / 开头的原文（去掉一个 /）'],
@@ -1537,7 +2094,7 @@
         ['/settings', '打开设置（/set 同效）'],
         ['/help', '显示本帮助'],
         ['↑ / ↓', '在输入框内浏览历史'],
-        ['← / →', '在历史面板翻页（搜索为空时）'],
+        ['← / →', '面板翻页（历史）或切换标签筛选（收藏）'],
         ['Ctrl+U', '清空输入框'],
       ];
 
@@ -2122,6 +2679,9 @@
 
     // 面板打开时优先处理面板自身：Esc 关闭、↑↓ 选择、Enter 应用
     if (UI.hasOpenPanel()) {
+      // 面板内联编辑（加标签/重命名标签）自己处理按键，不被面板级快捷键抢走
+      if (activeEl && activeEl.getAttribute &&
+          activeEl.getAttribute('data-bds-inline-input') === '1') return;
       // 搜索框里用输入法选词时，方向键/Enter 属于 IME，不要拦截
       if (e.isComposing) return;
       if (e.key === 'Escape') {
@@ -2146,6 +2706,17 @@
         e.preventDefault();
         e.stopImmediatePropagation();
         historyPanel._bdsFlipPage(e.key === 'ArrowRight' ? 1 : -1);
+        return;
+      }
+      // 收藏面板 ←/→ 在“全部/未标记/标签”之间切换
+      var pinsPanel = UI._pinsPanelEl;
+      if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') &&
+          pinsPanel && pinsPanel._bdsFlipTag &&
+          !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey &&
+          !(activeEl && activeEl.tagName === 'INPUT' && activeEl.value !== '')) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        pinsPanel._bdsFlipTag(e.key === 'ArrowRight' ? 1 : -1);
         return;
       }
       if (e.key === 'Enter' && UI.navApply()) {
@@ -2274,9 +2845,9 @@
         e.stopImmediatePropagation();
         var pinContent = pinMatch[1].trim();
         if (pinContent) {
-          PinManager.add(pinContent);
+          var pinRes = PinManager.add(pinContent);
           InputAdapter.clear(activeEl);
-          UI.showToast('已收藏：' + pinContent);
+          UI.showToast(pinRes.ok ? '已收藏：' + pinContent : pinRes.reason);
         }
         return;
       }
@@ -2334,7 +2905,7 @@
       if (hashMatch) {
         var n = parseInt(hashMatch[1], 10);
         if (n >= 1 && n <= PinManager._pins.length) {
-          var pinContent = PinManager._pins[n - 1];
+          var pinContent = PinManager._pins[n - 1].text;
           InputAdapter.setValue(activeEl, pinContent);
           InputAdapter.moveCursorToEnd(activeEl);
           SendTracker.arm(pinContent, activeEl);
@@ -2436,9 +3007,10 @@
       installKeyHandler();
       resolveKnownInput(true);
       watchKnownInput();
-      console.log(LOG_PREFIX, 'v0.2.4 启动完成，房间 ' + getRoomId() +
+      console.log(LOG_PREFIX, 'v0.3.0 启动完成，房间 ' + getRoomId() +
         '，历史 ' + HistoryManager.length + ' 条（面板显示最近 ' + Settings.get('historyLimit') + ' 条），收藏 ' +
-        PinManager._pins.length + ' 条，发送确认=' + (Settings.get('confirmSend') ? '开' : '关'));
+        PinManager._pins.length + ' 条（' + PinManager.tagStats().length + ' 个标签），发送确认=' +
+        (Settings.get('confirmSend') ? '开' : '关'));
       UI.showToast('Danmaku Shell 已就绪');
     } catch (e) {
       console.error(LOG_PREFIX, '启动失败：', e);
