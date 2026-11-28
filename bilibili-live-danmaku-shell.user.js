@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili Live Danmaku Shell
 // @namespace    https://github.com/ArteM1s-wxk/BiliBili-Live-Enhance
-// @version      0.2.3
+// @version      0.2.4
 // @description  为 Bilibili 直播间弹幕输入框增加类 Shell 的历史记录、搜索翻页与快捷编辑功能
 // @author       ArteM1s-wxk
 // @match        https://live.bilibili.com/*
@@ -63,6 +63,198 @@
     UI.hideAllPanels();
     // 换房间后弹幕框很可能是新节点，缓存作废
     resolveKnownInput(true);
+  }
+
+  // ── Time & Data helpers ───────────────────────────────────────
+
+  // 历史条目 { text, ts }；旧版本存的是纯字符串，迁移时 ts 记 0（面板不显示时间）
+  function normalizeHistoryEntry(item) {
+    if (typeof item === 'string') {
+      var s = item.trim();
+      return s ? { text: s, ts: 0 } : null;
+    }
+    if (item && typeof item.text === 'string') {
+      var t = item.text.trim();
+      if (!t) return null;
+      var ts = Number(item.ts);
+      return { text: t, ts: isFinite(ts) && ts > 0 ? ts : 0 };
+    }
+    return null;
+  }
+
+  function pad2(n) {
+    return n < 10 ? '0' + n : String(n);
+  }
+
+  function formatTimeAgo(ts) {
+    if (!ts) return '';
+    var now = Date.now();
+    var diff = Math.max(0, now - ts);
+    if (diff < 60 * 1000) return '刚刚';
+    if (diff < 60 * 60 * 1000) return Math.floor(diff / 60000) + ' 分钟前';
+    var d = new Date(ts);
+    var today = new Date(now);
+    if (d.toDateString() === today.toDateString()) {
+      return pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+    }
+    if (d.toDateString() === new Date(now - 86400000).toDateString()) return '昨天';
+    if (diff < 7 * 86400000) return Math.floor(diff / 86400000) + ' 天前';
+    if (d.getFullYear() === today.getFullYear()) {
+      return (d.getMonth() + 1) + '月' + d.getDate() + '日';
+    }
+    return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+  }
+
+  function formatFullTime(ts) {
+    if (!ts) return '';
+    try {
+      var d = new Date(ts);
+      return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) +
+        ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function formatStamp(d) {
+    return d.getFullYear() + pad2(d.getMonth() + 1) + pad2(d.getDate()) +
+      '-' + pad2(d.getHours()) + pad2(d.getMinutes());
+  }
+
+  // ── 导入 / 导出 ───────────────────────────────────────────────
+  //
+  // 数据只在本地 Tampermonkey 存储里，导出成 JSON 方便备份/换浏览器。
+  // 导入只合并到当前房间：按文本去重，时间戳保留较新的；不访问网络。
+
+  function buildExportPayload() {
+    return {
+      app: 'bili-live-danmaku-shell',
+      version: '0.2.4',
+      exportedAt: new Date().toISOString(),
+      roomId: getRoomId(),
+      history: HistoryManager.toExport(),
+      pins: PinManager.toExport(),
+    };
+  }
+
+  function startDownload(filename, data) {
+    var blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.style.setProperty('display', 'none', 'important');
+    // 面板打开时程序化触发下载，不应被当成“点击面板外部”而关闭面板
+    a.setAttribute('data-bds-ignore-outside', '1');
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(function () {
+      try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ }
+      if (a.parentNode) a.remove();
+    }, 0);
+  }
+
+  var _importInput = null;
+
+  function readJSONFile(onSuccess, onError) {
+    if (_importInput && _importInput.parentNode) _importInput.remove();
+    var input = document.createElement('input');
+    _importInput = input;
+    input.type = 'file';
+    input.accept = '.json,application/json';
+    input.style.setProperty('display', 'none', 'important');
+    // 选择文件期间保持面板打开：这次程序化 click 不算点外部
+    input.setAttribute('data-bds-ignore-outside', '1');
+
+    function cleanup() {
+      if (input.parentNode) input.remove();
+      if (_importInput === input) _importInput = null;
+    }
+
+    input.addEventListener('change', function () {
+      var file = input.files && input.files[0];
+      if (!file) {
+        cleanup();
+        return;
+      }
+      if (file.size > 5 * 1024 * 1024) {
+        cleanup();
+        onError('文件过大（超过 5MB）');
+        return;
+      }
+      var reader = new FileReader();
+      reader.onload = function () {
+        cleanup();
+        onSuccess(String(reader.result));
+      };
+      reader.onerror = function () {
+        cleanup();
+        onError('读取文件失败');
+      };
+      reader.readAsText(file);
+    });
+    input.addEventListener('cancel', cleanup);
+    document.body.appendChild(input);
+    input.click();
+  }
+
+  function validateImportPayload(data) {
+    if (!data || typeof data !== 'object') return '文件内容不是有效 JSON 对象';
+    if (!Array.isArray(data.history)) return '缺少 history 数组';
+    if (data.history.length > 5000) return '历史条目过多（最多 5000）';
+    if (data.pins !== undefined && !Array.isArray(data.pins)) return 'pins 必须是数组';
+    return '';
+  }
+
+  function exportCurrentRoom(onDone) {
+    var msg;
+    try {
+      var payload = buildExportPayload();
+      startDownload('bili-danmaku-' + payload.roomId + '-' + formatStamp(new Date()) + '.json', payload);
+      msg = '已导出 ' + payload.history.length + ' 条历史、' + payload.pins.length + ' 条收藏';
+      UI.showToast(msg);
+      if (onDone) onDone({ ok: true, message: msg });
+      return true;
+    } catch (err) {
+      console.warn(LOG_PREFIX, '导出失败：', err);
+      msg = '导出失败：' + (err && err.message ? err.message : err);
+      UI.showToast(msg);
+      if (onDone) onDone({ ok: false, message: msg });
+      return false;
+    }
+  }
+
+  function importCurrentRoom(onDone) {
+    function fail(msg) {
+      UI.showToast(msg);
+      if (onDone) onDone({ ok: false, message: msg });
+    }
+    readJSONFile(function (text) {
+      var data;
+      try {
+        data = JSON.parse(text);
+      } catch (err) {
+        fail('导入失败：文件不是有效 JSON');
+        return;
+      }
+      var invalid = validateImportPayload(data);
+      if (invalid) {
+        fail('导入失败：' + invalid);
+        return;
+      }
+      var addedHistory = HistoryManager.mergeEntries(data.history);
+      var addedPins = PinManager.mergePins(data.pins || []);
+      // 命令导入保持原样：导入后收起面板；面板按钮导入则保留面板并显示结果
+      if (!onDone) UI.hideAllPanels();
+      var msg = '导入完成：历史 +' + addedHistory + ' 条，收藏 +' + addedPins + ' 条';
+      if (data.roomId && String(data.roomId) !== getRoomId()) {
+        msg += '（来自房间 ' + data.roomId + '）';
+      }
+      UI.showToast(msg);
+      if (onDone) onDone({ ok: true, message: msg });
+    }, function (msg) {
+      fail('导入失败：' + msg);
+    });
   }
 
   // ── Settings ──────────────────────────────────────────────────
@@ -259,10 +451,18 @@
     _browseValue: null,
 
     load() {
+      var migrated = false;
       try {
-        const raw = GM_getValue(storageKey('history'), null);
+        var raw = GM_getValue(storageKey('history'), null);
         if (Array.isArray(raw)) {
-          this._history = raw.filter(function (s) { return typeof s === 'string' && s.trim().length > 0; });
+          var list = [];
+          for (var i = 0; i < raw.length; i++) {
+            var entry = normalizeHistoryEntry(raw[i]);
+            if (entry) list.push(entry);
+            else if (typeof raw[i] === 'string') migrated = true;
+            if (typeof raw[i] === 'string' && entry) migrated = true;
+          }
+          this._history = list.slice(-CONFIG.MAX_HISTORY);
         } else {
           this._history = [];
         }
@@ -270,6 +470,7 @@
         console.warn(LOG_PREFIX, '加载历史记录失败：', e);
         this._history = [];
       }
+      if (migrated) this.persist();
       this._index = this._history.length;
       this._draft = '';
       this._browseValue = null;
@@ -288,11 +489,11 @@
       if (!t) return;
       // 去重：先删除旧记录，再追加到末尾
       for (var i = this._history.length - 1; i >= 0; i--) {
-        if (this._history[i] === t) {
+        if (this._history[i].text === t) {
           this._history.splice(i, 1);
         }
       }
-      this._history.push(t);
+      this._history.push({ text: t, ts: Date.now() });
       // 存储只受硬上限约束；historyLimit 只决定面板展示多少，见 getAll()
       while (this._history.length > CONFIG.MAX_HISTORY) {
         this._history.shift();
@@ -326,7 +527,7 @@
       if (this._index > 0) {
         this._index--;
       }
-      this._browseValue = this._history[this._index];
+      this._browseValue = this._history[this._index].text;
       return this._browseValue;
     },
 
@@ -340,7 +541,7 @@
         this._browseValue = this._draft;
         return this._draft;
       }
-      this._browseValue = this._history[this._index];
+      this._browseValue = this._history[this._index].text;
       return this._browseValue;
     },
 
@@ -348,8 +549,8 @@
       var kw = keyword.trim().toLowerCase();
       if (!kw) return null;
       for (var i = this._history.length - 1; i >= 0; i--) {
-        if (this._history[i].toLowerCase().indexOf(kw) !== -1) {
-          return this._history[i];
+        if (this._history[i].text.toLowerCase().indexOf(kw) !== -1) {
+          return this._history[i].text;
         }
       }
       return null;
@@ -361,7 +562,7 @@
       var visible = this.getAll();
       var results = [];
       for (var i = 0; i < visible.length; i++) {
-        if (visible[i].toLowerCase().indexOf(kw) !== -1) {
+        if (visible[i].text.toLowerCase().indexOf(kw) !== -1) {
           results.push(visible[i]);
         }
       }
@@ -386,6 +587,43 @@
       var result = this._history.slice(Math.max(0, this._history.length - limit));
       result.reverse();
       return result;
+    },
+
+    // 导出全部已保存历史（旧到新），时间戳为 0 的条目导出为 ts: 0
+    toExport() {
+      return this._history.map(function (e) {
+        return { text: e.text, ts: e.ts };
+      });
+    },
+
+    // 导入合并：按文本去重，重复条目保留较新的时间戳；返回新增条数
+    mergeEntries(list) {
+      if (!Array.isArray(list)) return 0;
+      var indexByText = {};
+      for (var i = 0; i < this._history.length; i++) {
+        indexByText[this._history[i].text] = i;
+      }
+      var added = 0;
+      for (var j = 0; j < list.length; j++) {
+        var entry = normalizeHistoryEntry(list[j]);
+        if (!entry) continue;
+        if (Object.prototype.hasOwnProperty.call(indexByText, entry.text)) {
+          var existing = this._history[indexByText[entry.text]];
+          if (entry.ts > existing.ts) existing.ts = entry.ts;
+        } else {
+          indexByText[entry.text] = this._history.length;
+          this._history.push(entry);
+          added++;
+        }
+      }
+      while (this._history.length > CONFIG.MAX_HISTORY) {
+        this._history.shift();
+      }
+      this.persist();
+      this._index = this._history.length;
+      this._draft = '';
+      this._browseValue = null;
+      return added;
     },
   };
 
@@ -552,6 +790,28 @@
 
     getAll() {
       return this._pins.slice();
+    },
+
+    toExport() {
+      return this._pins.slice();
+    },
+
+    // 导入合并：按文本去重，超出上限时丢弃最早的收藏；返回新增条数
+    mergePins(list) {
+      if (!Array.isArray(list)) return 0;
+      var added = 0;
+      for (var i = 0; i < list.length; i++) {
+        if (typeof list[i] !== 'string') continue;
+        var t = list[i].trim();
+        if (!t || this.isPinned(t)) continue;
+        this._pins.push(t);
+        added++;
+      }
+      while (this._pins.length > CONFIG.MAX_PINS) {
+        this._pins.shift();
+      }
+      this.persist();
+      return added;
     },
   };
 
@@ -799,6 +1059,7 @@
     _registerClickOutside(panel, closeFn) {
       var clickOutside = function (e) {
         if (panel.contains(e.target)) return;
+        if (e.target && e.target.getAttribute && e.target.getAttribute('data-bds-ignore-outside') === '1') return;
         // 面板边缘留 8px 容错：点击翻页按钮时轻微点偏不应直接把面板关掉
         try {
           var r = panel.getBoundingClientRect();
@@ -881,7 +1142,7 @@
         var q = state.query.trim().toLowerCase();
         var items = [];
         for (var i = 0; i < all.length; i++) {
-          if (!q || all[i].toLowerCase().indexOf(q) !== -1) items.push(all[i]);
+          if (!q || all[i].text.toLowerCase().indexOf(q) !== -1) items.push(all[i]);
         }
 
         var pages = Math.max(1, Math.ceil(items.length / pageSize));
@@ -903,7 +1164,8 @@
           listEl.appendChild(emptyEl);
         } else {
           for (var j = 0; j < pageItems.length; j++) {
-            (function (text, rank) {
+            (function (entry, rank) {
+              var text = entry.text;
               var item = document.createElement('div');
               UI._setPanelItemBase(item);
 
@@ -931,6 +1193,18 @@
               span.style.setProperty('line-height', '1.5', 'important');
               span.style.setProperty('flex', '1', 'important');
               item.appendChild(span);
+
+              if (entry.ts) {
+                var timeEl = document.createElement('span');
+                timeEl.textContent = formatTimeAgo(entry.ts);
+                timeEl.title = formatFullTime(entry.ts);
+                timeEl.style.setProperty('color', UI._theme.textMuted, 'important');
+                timeEl.style.setProperty('font-size', '10.5px', 'important');
+                timeEl.style.setProperty('flex-shrink', '0', 'important');
+                timeEl.style.setProperty('margin-left', '6px', 'important');
+                timeEl.style.setProperty('user-select', 'none', 'important');
+                item.appendChild(timeEl);
+              }
 
               var star = document.createElement('span');
               var isPinned = PinManager.isPinned(text);
@@ -1256,6 +1530,8 @@
         ['#N', '发送第 N 条收藏（如 #1）'],
         ['!关键词', '打开历史并搜索关键词'],
         ['//文本', '发送以 / 开头的原文（去掉一个 /）'],
+        ['/export', '导出当前房间历史与收藏（JSON）'],
+        ['/import', '从 JSON 合并历史与收藏到当前房间'],
         ['/clear', '清空本房间历史'],
         ['/debug', '输出输入框诊断信息到控制台'],
         ['/settings', '打开设置（/set 同效）'],
@@ -1310,7 +1586,7 @@
     showSettingsPanel(input) {
       this.hideAllPanels();
       var shell = this._createPanelShell('设置', function () { UI.hideSettingsPanel(); },
-        '↑↓ 选择 · Enter 调整 · Esc 关闭');
+        '↑↓ 选择 · Enter 执行 · Esc 关闭');
       var body = shell.body;
       var navItems = [];
 
@@ -1422,6 +1698,67 @@
           body.appendChild(row);
         })(SETTINGS_SCHEMA[i]);
       }
+
+      // 数据操作：导出/导入当前房间的历史与收藏
+      var dataTitle = document.createElement('div');
+      dataTitle.textContent = '数据';
+      dataTitle.style.setProperty('margin-top', '12px', 'important');
+      dataTitle.style.setProperty('padding-top', '10px', 'important');
+      dataTitle.style.setProperty('border-top', '1px solid rgba(255,255,255,0.06)', 'important');
+      dataTitle.style.setProperty('font-size', '11px', 'important');
+      dataTitle.style.setProperty('letter-spacing', '0.5px', 'important');
+      dataTitle.style.setProperty('color', UI._theme.textMuted, 'important');
+      body.appendChild(dataTitle);
+
+      var dataRow = document.createElement('div');
+      dataRow.style.setProperty('display', 'flex', 'important');
+      dataRow.style.setProperty('gap', '8px', 'important');
+      dataRow.style.setProperty('margin-top', '8px', 'important');
+      body.appendChild(dataRow);
+
+      var dataStatus = document.createElement('div');
+      dataStatus.setAttribute('role', 'status');
+      dataStatus.style.setProperty('display', 'none', 'important');
+      dataStatus.style.setProperty('margin-top', '8px', 'important');
+      dataStatus.style.setProperty('font-size', '11.5px', 'important');
+      dataStatus.style.setProperty('line-height', '1.5', 'important');
+      dataStatus.style.setProperty('word-break', 'break-all', 'important');
+      body.appendChild(dataStatus);
+
+      function showDataStatus(res) {
+        dataStatus.textContent = res.message;
+        dataStatus.style.setProperty('color', res.ok ? UI._theme.accent : '#ff7b7b', 'important');
+        dataStatus.style.setProperty('display', 'block', 'important');
+      }
+
+      function makeDataButton(label, apply) {
+        var btn = document.createElement('div');
+        btn.textContent = label;
+        btn.style.setProperty('flex', '1', 'important');
+        btn.style.setProperty('padding', '8px 10px', 'important');
+        btn.style.setProperty('border-radius', '6px', 'important');
+        btn.style.setProperty('border', '1px solid rgba(0,161,214,0.35)', 'important');
+        btn.style.setProperty('background', 'rgba(0,161,214,0.12)', 'important');
+        btn.style.setProperty('color', UI._theme.accent, 'important');
+        btn.style.setProperty('font-size', '12.5px', 'important');
+        btn.style.setProperty('text-align', 'center', 'important');
+        btn.style.setProperty('cursor', 'pointer', 'important');
+        btn.style.setProperty('user-select', 'none', 'important');
+        btn.addEventListener('click', function (e) {
+          e.stopPropagation();
+          apply();
+        });
+        navItems.push({ el: btn, apply: apply });
+        dataRow.appendChild(btn);
+        return btn;
+      }
+
+      makeDataButton('导出 JSON', function () {
+        exportCurrentRoom(showDataStatus);
+      });
+      makeDataButton('导入 JSON', function () {
+        importCurrentRoom(showDataStatus);
+      });
 
       this._setNav(navItems);
       document.body.appendChild(shell.panel);
@@ -1902,6 +2239,24 @@
         return;
       }
 
+      // /export — 导出当前房间的历史与收藏为 JSON
+      if (trimmed === '/export') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        InputAdapter.clear(activeEl);
+        exportCurrentRoom();
+        return;
+      }
+
+      // /import — 从 JSON 合并到当前房间
+      if (trimmed === '/import') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        InputAdapter.clear(activeEl);
+        importCurrentRoom();
+        return;
+      }
+
       // /clear
       if (trimmed === '/clear') {
         e.preventDefault();
@@ -2067,6 +2422,7 @@
     PinManager: PinManager,
     Settings: Settings,
     getRoomId: getRoomId,
+    buildExportPayload: buildExportPayload,
     get config() { return CONFIG; },
   };
 
@@ -2080,7 +2436,7 @@
       installKeyHandler();
       resolveKnownInput(true);
       watchKnownInput();
-      console.log(LOG_PREFIX, 'v0.2.3 启动完成，房间 ' + getRoomId() +
+      console.log(LOG_PREFIX, 'v0.2.4 启动完成，房间 ' + getRoomId() +
         '，历史 ' + HistoryManager.length + ' 条（面板显示最近 ' + Settings.get('historyLimit') + ' 条），收藏 ' +
         PinManager._pins.length + ' 条，发送确认=' + (Settings.get('confirmSend') ? '开' : '关'));
       UI.showToast('Danmaku Shell 已就绪');
