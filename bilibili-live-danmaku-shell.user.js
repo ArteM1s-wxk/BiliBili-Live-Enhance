@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili Live Danmaku Shell
 // @namespace    https://github.com/ArteM1s-wxk/BiliBili-Live-Enhance
-// @version      0.3.0
+// @version      0.3.1
 // @description  为 Bilibili 直播间弹幕输入框增加类 Shell 的历史记录、搜索翻页、收藏标签与快捷编辑功能
 // @author       ArteM1s-wxk
 // @match        https://live.bilibili.com/*
@@ -132,7 +132,7 @@
   function buildExportPayload() {
     return {
       app: 'bili-live-danmaku-shell',
-      version: '0.3.0',
+      version: '0.3.1',
       exportedAt: new Date().toISOString(),
       roomId: getRoomId(),
       history: HistoryManager.toExport(),
@@ -917,6 +917,25 @@
       return true;
     },
 
+    updateText(index, text) {
+      if (index < 0 || index >= this._pins.length) return { ok: false, reason: '收藏不存在' };
+      var next = String(text == null ? '' : text).trim();
+      if (!next) return { ok: false, reason: '收藏内容不能为空' };
+      var entry = this._pins[index];
+      if (next === entry.text) return { ok: true, changed: false };
+      var tagKey = entry.tags.slice().sort().join('\u0000');
+      for (var i = 0; i < this._pins.length; i++) {
+        if (i === index) continue;
+        var other = this._pins[i];
+        if (other.text === next && other.tags.slice().sort().join('\u0000') === tagKey) {
+          return { ok: false, reason: '已存在相同文本和标签的收藏' };
+        }
+      }
+      entry.text = next;
+      this.persist();
+      return { ok: true, changed: true };
+    },
+
     renameTag(oldTag, newTag) {
       var next = String(newTag || '').trim();
       if (!next) return { ok: false, reason: '标签名不能为空' };
@@ -1484,8 +1503,9 @@
     showPinsPanel(input) {
       this.hideAllPanels();
       var self = this;
-      var state = { query: '', tagFilter: null, editor: null, focusEditor: false };
+      var state = { query: '', tagFilter: null, editor: null, focusEditor: false, textEditor: null, focusTextEditor: false };
       var editorInputEl = null;
+      var textEditorInputEl = null;
 
       var shell = this._createPanelShell('收藏列表',
         function () { UI.hidePinsPanel(); },
@@ -1516,6 +1536,8 @@
       function afterMutation() {
         state.editor = null;
         state.focusEditor = false;
+        state.textEditor = null;
+        state.focusTextEditor = false;
         render();
         try {
           search.focus({ preventScroll: true });
@@ -1565,6 +1587,45 @@
         return inp;
       }
 
+      function focusTextEditorInput() {
+        if (!textEditorInputEl) return;
+        try { textEditorInputEl.focus({ preventScroll: true }); } catch (e) { textEditorInputEl.focus(); }
+      }
+
+      function buildTextEditor(entry) {
+        textEditorInputEl = null;
+        var inp = inlineInput('修改弹幕内容，回车保存');
+        inp.setAttribute('data-bds-text-editor', '1');
+        inp.value = entry.text;
+        inp.style.setProperty('flex', '1', 'important');
+        inp.style.setProperty('width', 'auto', 'important');
+        inp.style.setProperty('font-size', '13px', 'important');
+        textEditorInputEl = inp;
+        inp.addEventListener('keydown', function (ev) {
+          ev.stopPropagation();
+          if (ev.key === 'Enter') {
+            ev.preventDefault();
+            var res = PinManager.updateText(entry.index, inp.value);
+            if (!res.ok) {
+              UI.showToast(res.reason);
+              return;
+            }
+            state.textEditor = null;
+            state.focusTextEditor = false;
+            render();
+            try { search.focus({ preventScroll: true }); } catch (e) { search.focus(); }
+            if (res.changed) UI.showToast('收藏内容已更新');
+          } else if (ev.key === 'Escape') {
+            ev.preventDefault();
+            state.textEditor = null;
+            state.focusTextEditor = false;
+            render();
+            try { search.focus({ preventScroll: true }); } catch (e) { search.focus(); }
+          }
+        });
+        return inp;
+      }
+
       function startRename(chip, oldTag) {
         chip.textContent = '';
         chip.style.setProperty('background', 'rgba(255,255,255,0.08)', 'important');
@@ -1611,6 +1672,8 @@
       function openTagEditor(index) {
         state.editor = index;
         state.focusEditor = true;
+        state.textEditor = null;
+        state.focusTextEditor = false;
         render();
       }
 
@@ -1753,11 +1816,13 @@
         chipsEl.appendChild(makeChip('全部 (' + pins.length + ')', state.tagFilter === null, function () {
           state.tagFilter = null;
           state.editor = null;
+          state.textEditor = null;
           render();
         }));
         chipsEl.appendChild(makeChip('未标记 (' + untagged + ')', state.tagFilter === '', function () {
           state.tagFilter = '';
           state.editor = null;
+          state.textEditor = null;
           render();
         }));
         for (var s = 0; s < stats.length; s++) {
@@ -1765,6 +1830,7 @@
             var chip = makeChip(item.tag + ' (' + item.count + ')', state.tagFilter === item.tag, function () {
               state.tagFilter = item.tag;
               state.editor = null;
+              state.textEditor = null;
               render();
             });
             var edit = document.createElement('span');
@@ -1854,16 +1920,20 @@
               badge.style.setProperty('text-align', 'center', 'important');
               line.appendChild(badge);
 
-              var span = document.createElement('span');
-              span.textContent = entry.text;
-              span.style.setProperty('cursor', 'pointer', 'important');
-              span.style.setProperty('word-break', 'break-word', 'important');
-              span.style.setProperty('color', UI._theme.textPrimary, 'important');
-              span.style.setProperty('font-size', '13.5px', 'important');
-              span.style.setProperty('line-height', '1.5', 'important');
-              span.style.setProperty('flex', '1', 'important');
-              span.addEventListener('click', applyPinItem);
-              line.appendChild(span);
+              if (state.textEditor === entry.index) {
+                line.appendChild(buildTextEditor(entry));
+              } else {
+                var span = document.createElement('span');
+                span.textContent = entry.text;
+                span.style.setProperty('cursor', 'pointer', 'important');
+                span.style.setProperty('word-break', 'break-word', 'important');
+                span.style.setProperty('color', UI._theme.textPrimary, 'important');
+                span.style.setProperty('font-size', '13.5px', 'important');
+                span.style.setProperty('line-height', '1.5', 'important');
+                span.style.setProperty('flex', '1', 'important');
+                span.addEventListener('click', applyPinItem);
+                line.appendChild(span);
+              }
 
               var actions = document.createElement('span');
               actions.style.setProperty('flex-shrink', '0', 'important');
@@ -1897,6 +1967,16 @@
                 });
                 return btn;
               }
+
+              var editBtn = makeBtn('✎', '修改收藏内容');
+              editBtn.addEventListener('click', function (e) {
+                e.stopPropagation();
+                state.textEditor = entry.index;
+                state.focusTextEditor = true;
+                state.editor = null;
+                render();
+              });
+              actions.appendChild(editBtn);
 
               var upBtn = makeBtn('↑', '上移');
               if (pos === 0) {
@@ -1962,6 +2042,7 @@
                     e.stopPropagation();
                     state.tagFilter = tag;
                     state.editor = null;
+                    state.textEditor = null;
                     render();
                   });
                   pill.appendChild(label);
@@ -2023,11 +2104,16 @@
           state.focusEditor = false;
           focusEditorInput();
         }
+        if (state.focusTextEditor) {
+          state.focusTextEditor = false;
+          focusTextEditorInput();
+        }
       }
 
       search.addEventListener('input', function () {
         state.query = search.value;
         state.editor = null;
+        state.textEditor = null;
         render();
       });
 
@@ -2041,6 +2127,7 @@
         var next = (at + delta + filters.length) % filters.length;
         state.tagFilter = filters[next];
         state.editor = null;
+        state.textEditor = null;
         render();
       };
 
@@ -2082,7 +2169,7 @@
       var body = shell.body;
       var rows = [
         ['/his', '查看历史（支持搜索、翻页）'],
-        ['/pins', '收藏列表（搜索、标签筛选、管理标签）'],
+        ['/pins', '收藏列表（搜索、标签筛选、管理标签、修改内容）'],
         ['/pin 内容', '收藏一条弹幕（之后再打标签）'],
         ['#N', '发送第 N 条收藏（如 #1）'],
         ['!关键词', '打开历史并搜索关键词'],
@@ -3007,7 +3094,7 @@
       installKeyHandler();
       resolveKnownInput(true);
       watchKnownInput();
-      console.log(LOG_PREFIX, 'v0.3.0 启动完成，房间 ' + getRoomId() +
+      console.log(LOG_PREFIX, 'v0.3.1 启动完成，房间 ' + getRoomId() +
         '，历史 ' + HistoryManager.length + ' 条（面板显示最近 ' + Settings.get('historyLimit') + ' 条），收藏 ' +
         PinManager._pins.length + ' 条（' + PinManager.tagStats().length + ' 个标签），发送确认=' +
         (Settings.get('confirmSend') ? '开' : '关'));
