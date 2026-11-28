@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Bilibili Live Danmaku Shell
 // @namespace    https://github.com/ArteM1s-wxk/BiliBili-Live-Enhance
-// @version      0.3.1
-// @description  为 Bilibili 直播间弹幕输入框增加类 Shell 的历史记录、搜索翻页、收藏标签与快捷编辑功能
+// @version      0.3.2
+// @description  为 Bilibili 直播间弹幕输入框增加类 Shell 的历史记录、搜索翻页、收藏标签、快捷补全与快捷编辑功能
 // @author       ArteM1s-wxk
 // @match        https://live.bilibili.com/*
 // @grant        GM_getValue
@@ -33,6 +33,9 @@
     KNOWN_INPUT_MIN_SCORE: 45,
     // 发送确认的三次采样时刻（毫秒）：站点清空输入框才算发送成功
     SEND_CONFIRM_DELAYS: [0, 350, 1200],
+    // 输入补全：最少几个字符触发，最多显示几条候选
+    SUGGEST_MIN_CHARS: 2,
+    SUGGEST_LIMIT: 5,
     _debug: false,
   };
 
@@ -64,6 +67,7 @@
     HistoryManager.load();
     PinManager.load();
     UI.hideAllPanels();
+    InlineSuggest.hide();
     // 换房间后弹幕框很可能是新节点，缓存作废
     resolveKnownInput(true);
   }
@@ -132,7 +136,7 @@
   function buildExportPayload() {
     return {
       app: 'bili-live-danmaku-shell',
-      version: '0.3.1',
+      version: '0.3.2',
       exportedAt: new Date().toISOString(),
       roomId: getRoomId(),
       history: HistoryManager.toExport(),
@@ -285,7 +289,27 @@
       label: '历史面板显示条数',
       desc: '只影响 /his 面板与搜索能查看的最近条数，不会删除已保存的历史；最多 1000',
     },
+    {
+      key: 'inlineSuggest',
+      type: 'enum',
+      default: 'history',
+      options: [
+        { value: 'history', label: '历史' },
+        { value: 'pins', label: '收藏' },
+        { value: 'off', label: '关闭' },
+      ],
+      label: '输入时快捷补全',
+      desc: '输入 2 个字后显示匹配候选；Tab 或点击填入，Esc 关闭；不会自动发送',
+    },
   ];
+
+  function findEnumOption(def, value) {
+    var opts = def.options || [];
+    for (var i = 0; i < opts.length; i++) {
+      if (opts[i].value === value) return opts[i];
+    }
+    return null;
+  }
 
   function getSettingDef(key) {
     for (var i = 0; i < SETTINGS_SCHEMA.length; i++) {
@@ -303,7 +327,7 @@
   }
 
   const Settings = {
-    _data: { confirmSend: true, historyLimit: 100 },
+    _data: { confirmSend: true, historyLimit: 100, inlineSuggest: 'history' },
 
     load() {
       try {
@@ -312,9 +336,14 @@
           for (var i = 0; i < SETTINGS_SCHEMA.length; i++) {
             var def = SETTINGS_SCHEMA[i];
             if (!Object.prototype.hasOwnProperty.call(raw, def.key)) continue;
-            this._data[def.key] = def.type === 'number'
-              ? clampSetting(def, raw[def.key])
-              : !!raw[def.key];
+            if (def.type === 'number') {
+              this._data[def.key] = clampSetting(def, raw[def.key]);
+            } else if (def.type === 'enum') {
+              var opt = findEnumOption(def, raw[def.key]);
+              this._data[def.key] = opt ? opt.value : def.default;
+            } else {
+              this._data[def.key] = !!raw[def.key];
+            }
           }
         }
       } catch (e) {
@@ -330,6 +359,9 @@
       var def = getSettingDef(key);
       if (def && def.type === 'number') {
         this._data[key] = clampSetting(def, value);
+      } else if (def && def.type === 'enum') {
+        var opt = findEnumOption(def, value);
+        this._data[key] = opt ? opt.value : def.default;
       } else {
         this._data[key] = !!value;
       }
@@ -340,7 +372,22 @@
       }
     },
 
+    nextEnum(key) {
+      var def = getSettingDef(key);
+      if (!def || def.type !== 'enum') return this._data[key];
+      var opts = def.options || [];
+      var at = -1;
+      for (var i = 0; i < opts.length; i++) {
+        if (opts[i].value === this._data[key]) { at = i; break; }
+      }
+      var next = opts[(at + 1) % opts.length];
+      this.set(key, next.value);
+      return next.value;
+    },
+
     toggle(key) {
+      var def = getSettingDef(key);
+      if (def && def.type === 'enum') return this.nextEnum(key);
       this.set(key, !this._data[key]);
       return this._data[key];
     },
@@ -374,7 +421,17 @@
       } else if (input.innerText !== undefined) {
         input.innerText = val;
       }
-      this._dispatchInput(input, val);
+      // 标记程序化写入：InputAdapter 自己派发的 input 事件不应被输入补全当成用户输入
+      this._setting = (this._setting || 0) + 1;
+      try {
+        this._dispatchInput(input, val);
+      } finally {
+        this._setting--;
+      }
+    },
+
+    isSetting() {
+      return (this._setting || 0) > 0;
     },
 
     _findValueSetter(input) {
@@ -2181,6 +2238,7 @@
         ['/settings', '打开设置（/set 同效）'],
         ['/help', '显示本帮助'],
         ['↑ / ↓', '在输入框内浏览历史'],
+        ['Tab', '候选浮层打开时填入候选（来源在 /settings 切换）'],
         ['← / →', '面板翻页（历史）或切换标签筛选（收藏）'],
         ['Ctrl+U', '清空输入框'],
       ];
@@ -2318,6 +2376,42 @@
             row.appendChild(controls);
 
             apply = function () { adjust(def.step); };
+          } else if (def.type === 'enum') {
+            var optsWrap = document.createElement('div');
+            optsWrap.style.setProperty('display', 'flex', 'important');
+            optsWrap.style.setProperty('flex-wrap', 'wrap', 'important');
+            optsWrap.style.setProperty('justify-content', 'flex-end', 'important');
+            optsWrap.style.setProperty('gap', '4px', 'important');
+            optsWrap.style.setProperty('flex-shrink', '0', 'important');
+            optsWrap.style.setProperty('margin-left', '10px', 'important');
+            optsWrap.style.setProperty('max-width', '170px', 'important');
+
+            for (var oi = 0; oi < def.options.length; oi++) {
+              (function (opt) {
+                var on = Settings.get(def.key) === opt.value;
+                var btn = document.createElement('span');
+                btn.textContent = opt.label;
+                btn.style.setProperty('cursor', 'pointer', 'important');
+                btn.style.setProperty('padding', '3px 8px', 'important');
+                btn.style.setProperty('border-radius', '10px', 'important');
+                btn.style.setProperty('font-size', '11.5px', 'important');
+                btn.style.setProperty('user-select', 'none', 'important');
+                btn.style.setProperty('white-space', 'nowrap', 'important');
+                btn.style.setProperty('color', on ? '#0b0b0b' : UI._theme.textSecondary, 'important');
+                btn.style.setProperty('background', on ? UI._theme.accent : 'rgba(255,255,255,0.08)', 'important');
+                btn.addEventListener('click', function (e) {
+                  e.stopPropagation();
+                  Settings.set(def.key, opt.value);
+                  UI.showSettingsPanel(input);
+                });
+                optsWrap.appendChild(btn);
+              })(def.options[oi]);
+            }
+            row.appendChild(optsWrap);
+            apply = function () {
+              Settings.nextEnum(def.key);
+              UI.showSettingsPanel(input);
+            };
           } else {
             var on = Settings.get(def.key);
             var stateEl = document.createElement('span');
@@ -2419,6 +2513,267 @@
       }
       panel.remove();
       this._settingsPanelEl = null;
+    },
+  };
+
+  // ── Inline Suggest ────────────────────────────────────────────
+  //
+  // 输入时从当前房间的历史或收藏里匹配，在输入框上方显示候选。
+  // 只负责“填入”，发送仍由站点处理；也不会写历史、不会自动发送。
+
+  const InlineSuggest = {
+    _el: null,
+    _items: [],
+    _index: 0,
+    _visible: false,
+    _input: null,
+    _accepting: false,
+    _composing: false,
+
+    init() {
+      var self = this;
+      document.addEventListener('input', function (e) {
+        var target = e.target;
+        if (!target || !isDanmakuInput(target)) return;
+        if (self._composing) return;
+        if (InputAdapter.isSetting()) { self.hide(); return; }
+        self._input = target;
+        self._refresh();
+      }, true);
+
+      document.addEventListener('compositionstart', function (e) {
+        if (self._input && e.target === self._input) {
+          self._composing = true;
+          self.hide();
+        }
+      }, true);
+
+      document.addEventListener('compositionend', function (e) {
+        if (!self._input || e.target !== self._input) return;
+        self._composing = false;
+        setTimeout(function () { self._refresh(); }, 0);
+      }, true);
+
+      document.addEventListener('focusout', function (e) {
+        if (self._input && e.target === self._input) {
+          self._composing = false;
+          self.hide();
+        }
+      }, true);
+
+      window.addEventListener('scroll', function () {
+        if (self._visible) self._position();
+      }, true);
+      window.addEventListener('resize', function () {
+        if (self._visible) self._position();
+      });
+    },
+
+    _mode() {
+      return Settings.get('inlineSuggest') || 'off';
+    },
+
+    _ensureEl() {
+      if (this._el) return this._el;
+      var el = document.createElement('div');
+      el.setAttribute('data-bds-suggest', '1');
+      el.style.setProperty('position', 'fixed', 'important');
+      el.style.setProperty('display', 'none', 'important');
+      el.style.setProperty('z-index', '2147483645', 'important');
+      el.style.setProperty('min-width', '200px', 'important');
+      el.style.setProperty('max-width', '460px', 'important');
+      el.style.setProperty('padding', '4px', 'important');
+      el.style.setProperty('border-radius', '8px', 'important');
+      el.style.setProperty('border', '1px solid rgba(0,161,214,0.35)', 'important');
+      el.style.setProperty('background', 'rgba(24,24,26,0.98)', 'important');
+      el.style.setProperty('box-shadow', '0 6px 24px rgba(0,0,0,0.45)', 'important');
+      el.style.setProperty('font-family', 'inherit', 'important');
+      el.style.setProperty('overflow', 'hidden', 'important');
+      // 点击候选时不要把焦点从输入框抢走
+      el.addEventListener('mousedown', function (e) { e.preventDefault(); });
+      document.body.appendChild(el);
+      this._el = el;
+      return el;
+    },
+
+    _refresh() {
+      var input = this._input;
+      if (!input || !isConnected(input)) { this.hide(); return; }
+      var mode = this._mode();
+      var query = InputAdapter.getValue(input).trim();
+      if (mode === 'off' || query.length < CONFIG.SUGGEST_MIN_CHARS) { this.hide(); return; }
+      var first = query.charAt(0);
+      // 命令与字面转义不该弹候选
+      if (first === '/' || first === '!' || first === '！') { this.hide(); return; }
+      var items = this._matches(query, mode);
+      if (!items.length) { this.hide(); return; }
+      this._items = items;
+      this._index = 0;
+      this._render();
+      this._position();
+      this._visible = true;
+      this._el.style.setProperty('display', 'block', 'important');
+    },
+
+    _matches(query, mode) {
+      var low = query.toLowerCase();
+      var pool = [];
+      var i;
+      if (mode === 'pins') {
+        var pins = PinManager.getAll();
+        for (i = 0; i < pins.length; i++) {
+          pool.push({ text: pins[i].text, badge: '收藏' + (pins[i].tags.length ? ' · ' + pins[i].tags.join('/') : '') });
+        }
+      } else {
+        var history = HistoryManager.getAll();
+        for (i = 0; i < history.length; i++) {
+          pool.push({ text: history[i].text, badge: '历史' });
+        }
+      }
+      var seen = {};
+      var out = [];
+      for (i = 0; i < pool.length; i++) {
+        var text = pool[i].text;
+        if (!text || text === query || seen[text]) continue;
+        var at = text.toLowerCase().indexOf(low);
+        if (at < 0) continue;
+        seen[text] = true;
+        out.push({ text: text, badge: pool[i].badge, score: at === 0 ? 2 : 1, at: at });
+      }
+      out.sort(function (a, b) {
+        return b.score - a.score || a.at - b.at;
+      });
+      return out.slice(0, CONFIG.SUGGEST_LIMIT);
+    },
+
+    _render() {
+      var el = this._ensureEl();
+      while (el.firstChild) el.removeChild(el.firstChild);
+      var self = this;
+      for (var i = 0; i < this._items.length; i++) {
+        (function (item, idx) {
+          var row = document.createElement('div');
+          row.style.setProperty('display', 'flex', 'important');
+          row.style.setProperty('align-items', 'center', 'important');
+          row.style.setProperty('gap', '8px', 'important');
+          row.style.setProperty('padding', '5px 8px', 'important');
+          row.style.setProperty('border-radius', '5px', 'important');
+          row.style.setProperty('cursor', 'pointer', 'important');
+          row.style.setProperty('font-size', '13px', 'important');
+          row.style.setProperty('color', UI._theme.textPrimary, 'important');
+
+          var text = document.createElement('span');
+          text.textContent = item.text;
+          text.style.setProperty('flex', '1', 'important');
+          text.style.setProperty('min-width', '0', 'important');
+          text.style.setProperty('overflow', 'hidden', 'important');
+          text.style.setProperty('text-overflow', 'ellipsis', 'important');
+          text.style.setProperty('white-space', 'nowrap', 'important');
+
+          var badge = document.createElement('span');
+          badge.textContent = item.badge;
+          badge.title = item.badge;
+          badge.style.setProperty('flex-shrink', '0', 'important');
+          badge.style.setProperty('max-width', '120px', 'important');
+          badge.style.setProperty('overflow', 'hidden', 'important');
+          badge.style.setProperty('text-overflow', 'ellipsis', 'important');
+          badge.style.setProperty('white-space', 'nowrap', 'important');
+          badge.style.setProperty('font-size', '10.5px', 'important');
+          badge.style.setProperty('color', UI._theme.textMuted, 'important');
+
+          row.appendChild(text);
+          row.appendChild(badge);
+          row.addEventListener('mouseenter', function () {
+            self._index = idx;
+            self._paint();
+          });
+          row.addEventListener('click', function (e) {
+            e.stopPropagation();
+            self.accept(idx);
+          });
+          el.appendChild(row);
+        })(this._items[i], i);
+      }
+      this._paint();
+    },
+
+    _paint() {
+      if (!this._el) return;
+      var rows = this._el.childNodes;
+      for (var i = 0; i < rows.length; i++) {
+        rows[i].style.setProperty(
+          'background',
+          i === this._index ? 'rgba(0,161,214,0.18)' : 'transparent',
+          'important'
+        );
+      }
+    },
+
+    _position() {
+      var el = this._el;
+      var input = this._input;
+      if (!el || !input) return;
+      var rect = input.getBoundingClientRect ? input.getBoundingClientRect() : null;
+      if (!rect) return;
+      var width = Math.max(220, Math.min(rect.width || 320, 460));
+      el.style.setProperty('width', width + 'px', 'important');
+      var vw = window.innerWidth || 1024;
+      var left = Math.max(8, Math.min(rect.left, vw - width - 8));
+      el.style.setProperty('left', left + 'px', 'important');
+      var height = el.offsetHeight || (this._items.length * 30 + 8);
+      var top = rect.top - height - 6;
+      el.style.setProperty('display', 'block', 'important');
+      if (top < 8) top = rect.bottom + 6;
+      el.style.setProperty('top', top + 'px', 'important');
+    },
+
+    handleKey(e) {
+      if (!this._visible || !this._items.length) return false;
+      if (e.isComposing) return false;
+      var plain = !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey;
+
+      if (e.key === 'Tab' && plain) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        this.accept(this._index);
+        return true;
+      }
+      if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && plain) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        var delta = e.key === 'ArrowDown' ? 1 : -1;
+        var n = this._items.length;
+        this._index = (this._index + delta + n) % n;
+        this._paint();
+        return true;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        this.hide();
+        return true;
+      }
+      return false;
+    },
+
+    accept(index) {
+      var item = this._items[index];
+      if (!item || !this._input) return;
+      this._accepting = true;
+      try {
+        InputAdapter.setValue(this._input, item.text);
+        InputAdapter.moveCursorToEnd(this._input);
+      } finally {
+        this._accepting = false;
+      }
+      this.hide();
+    },
+
+    hide() {
+      this._visible = false;
+      this._items = [];
+      this._index = 0;
+      if (this._el) this._el.style.setProperty('display', 'none', 'important');
     },
   };
 
@@ -2826,6 +3181,9 @@
 
     if (e.isComposing) return;
 
+    // 候选浮层打开时，Tab/↑↓/Esc 归它，Enter 仍走发送
+    if (InlineSuggest.handleKey(e)) return;
+
     var text = InputAdapter.getValue(activeEl);
 
     // Ctrl+U / Cmd+U: 清空输入
@@ -2856,7 +3214,8 @@
     if (e.key === 'Enter') {
       var trimmed = text.trim();
 
-      // 任何一次真正的 Enter 都先收起浮层，避免面板开着却把消息发出去
+      // 任何一次真正的 Enter 都先收起浮层与面板，避免面板开着却把消息发出去
+      InlineSuggest.hide();
       UI.hideAllPanels();
 
       if (trimmed && (trimmed.charAt(0) === '/' || trimmed.charAt(0) === '!' || trimmed.charAt(0) === '！')) {
@@ -3062,6 +3421,7 @@
       var text = InputAdapter.getValue(activeEl).trim();
       if (!text) return;
       if (isSendButtonClick(e, activeEl)) {
+        InlineSuggest.hide();
         SendTracker.arm(text, activeEl);
       }
     }, true);
@@ -3081,6 +3441,7 @@
     Settings: Settings,
     getRoomId: getRoomId,
     buildExportPayload: buildExportPayload,
+    InlineSuggest: InlineSuggest,
     get config() { return CONFIG; },
   };
 
@@ -3092,12 +3453,13 @@
       PinManager.load();
       _loadedRoomId = getRoomId();
       installKeyHandler();
+      InlineSuggest.init();
       resolveKnownInput(true);
       watchKnownInput();
-      console.log(LOG_PREFIX, 'v0.3.1 启动完成，房间 ' + getRoomId() +
+      console.log(LOG_PREFIX, 'v0.3.2 启动完成，房间 ' + getRoomId() +
         '，历史 ' + HistoryManager.length + ' 条（面板显示最近 ' + Settings.get('historyLimit') + ' 条），收藏 ' +
         PinManager._pins.length + ' 条（' + PinManager.tagStats().length + ' 个标签），发送确认=' +
-        (Settings.get('confirmSend') ? '开' : '关'));
+        (Settings.get('confirmSend') ? '开' : '关') + '，输入补全=' + Settings.get('inlineSuggest'));
       UI.showToast('Danmaku Shell 已就绪');
     } catch (e) {
       console.error(LOG_PREFIX, '启动失败：', e);
