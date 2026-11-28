@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Bilibili Live Danmaku Shell
 // @namespace    https://github.com/ArteM1s-wxk/BiliBili-Live-Enhance
-// @version      0.2.2
-// @description  为 Bilibili 直播间弹幕输入框增加类 Shell 的历史记录与快捷编辑功能
+// @version      0.2.3
+// @description  为 Bilibili 直播间弹幕输入框增加类 Shell 的历史记录、搜索翻页与快捷编辑功能
 // @author       ArteM1s-wxk
 // @match        https://live.bilibili.com/*
 // @grant        GM_getValue
@@ -20,7 +20,8 @@
   const LOG_PREFIX = '[BiliDanmakuShell]';
   const CONFIG = {
     STORAGE_PREFIX: 'bili_live_danmaku_shell',
-    MAX_HISTORY: 100,
+    // 本地存储的硬上限；面板显示多少由设置里的 historyLimit 决定，互不影响
+    MAX_HISTORY: 1000,
     MAX_PINS: 50,
     HISTORY_PANEL_LIMIT: 10,
     TOAST_DURATION: 2000,
@@ -66,30 +67,59 @@
 
   // ── Settings ──────────────────────────────────────────────────
   //
-  // 设置是全局的（不按房间区分）。目前只有 confirmSend 一项：
-  // 开启时只有"站点清空了输入框"才记历史；关闭时退回 Enter/点击即记。
+  // 设置是全局的（不按房间区分）：confirmSend 控制历史记录时机，
+  // historyLimit 只控制 /his 面板与搜索能看到最近多少条，不会删除已保存数据。
 
   var SETTINGS_KEY = CONFIG.STORAGE_PREFIX + '_settings';
 
   const SETTINGS_SCHEMA = [
     {
       key: 'confirmSend',
+      type: 'boolean',
+      default: true,
       label: '发送确认后记入历史',
       desc: '开启：输入框被清空（发送成功）才记录；关闭：按 Enter / 点发送即记录',
     },
+    {
+      key: 'historyLimit',
+      type: 'number',
+      default: 100,
+      min: 50,
+      max: 1000,
+      step: 50,
+      label: '历史面板显示条数',
+      desc: '只影响 /his 面板与搜索能查看的最近条数，不会删除已保存的历史；最多 1000',
+    },
   ];
 
+  function getSettingDef(key) {
+    for (var i = 0; i < SETTINGS_SCHEMA.length; i++) {
+      if (SETTINGS_SCHEMA[i].key === key) return SETTINGS_SCHEMA[i];
+    }
+    return null;
+  }
+
+  function clampSetting(def, value) {
+    var n = parseInt(value, 10);
+    if (isNaN(n)) n = def.default;
+    if (def.min !== undefined && n < def.min) n = def.min;
+    if (def.max !== undefined && n > def.max) n = def.max;
+    return n;
+  }
+
   const Settings = {
-    _data: { confirmSend: true },
+    _data: { confirmSend: true, historyLimit: 100 },
 
     load() {
       try {
         var raw = GM_getValue(SETTINGS_KEY, null);
         if (raw && typeof raw === 'object') {
-          for (var k in this._data) {
-            if (Object.prototype.hasOwnProperty.call(raw, k)) {
-              this._data[k] = !!raw[k];
-            }
+          for (var i = 0; i < SETTINGS_SCHEMA.length; i++) {
+            var def = SETTINGS_SCHEMA[i];
+            if (!Object.prototype.hasOwnProperty.call(raw, def.key)) continue;
+            this._data[def.key] = def.type === 'number'
+              ? clampSetting(def, raw[def.key])
+              : !!raw[def.key];
           }
         }
       } catch (e) {
@@ -102,7 +132,12 @@
     },
 
     set(key, value) {
-      this._data[key] = !!value;
+      var def = getSettingDef(key);
+      if (def && def.type === 'number') {
+        this._data[key] = clampSetting(def, value);
+      } else {
+        this._data[key] = !!value;
+      }
       try {
         GM_setValue(SETTINGS_KEY, this._data);
       } catch (e) {
@@ -258,7 +293,7 @@
         }
       }
       this._history.push(t);
-      // 超过上限则删除最早记录
+      // 存储只受硬上限约束；historyLimit 只决定面板展示多少，见 getAll()
       while (this._history.length > CONFIG.MAX_HISTORY) {
         this._history.shift();
       }
@@ -323,13 +358,14 @@
     searchAll(keyword) {
       var kw = keyword.trim().toLowerCase();
       if (!kw) return [];
+      var visible = this.getAll();
       var results = [];
-      for (var i = this._history.length - 1; i >= 0; i--) {
-        if (this._history[i].toLowerCase().indexOf(kw) !== -1) {
-          results.push(this._history[i]);
+      for (var i = 0; i < visible.length; i++) {
+        if (visible[i].toLowerCase().indexOf(kw) !== -1) {
+          results.push(visible[i]);
         }
       }
-      return results; // 从新到旧
+      return results; // 从新到旧，范围与 /his 面板一致
     },
 
     clear() {
@@ -344,10 +380,10 @@
       }
     },
 
-    getRecent(count) {
-      count = count || CONFIG.HISTORY_PANEL_LIMIT;
-      var start = Math.max(0, this._history.length - count);
-      var result = this._history.slice(start);
+    // 面板可查看的历史：最近 historyLimit 条，从新到旧（不改动 _history）
+    getAll() {
+      var limit = Settings.get('historyLimit') || CONFIG.MAX_HISTORY;
+      var result = this._history.slice(Math.max(0, this._history.length - limit));
       result.reverse();
       return result;
     },
@@ -675,6 +711,25 @@
       });
     },
 
+    // 面板顶部的搜索输入框
+    _makeSearchInput(placeholder) {
+      var search = document.createElement('input');
+      search.type = 'text';
+      search.placeholder = placeholder;
+      search.style.setProperty('width', '100%', 'important');
+      search.style.setProperty('box-sizing', 'border-box', 'important');
+      search.style.setProperty('background', 'rgba(255,255,255,0.06)', 'important');
+      search.style.setProperty('border', '1px solid rgba(255,255,255,0.08)', 'important');
+      search.style.setProperty('border-radius', '6px', 'important');
+      search.style.setProperty('padding', '6px 10px', 'important');
+      search.style.setProperty('color', this._theme.textPrimary, 'important');
+      search.style.setProperty('font-size', '12.5px', 'important');
+      search.style.setProperty('outline', 'none', 'important');
+      search.style.setProperty('margin-bottom', '8px', 'important');
+      search.addEventListener('keydown', function (e) { e.stopPropagation(); });
+      return search;
+    },
+
     // 面板键盘导航状态：{ items: [{ el, apply }], index }
     _nav: null,
 
@@ -743,9 +798,19 @@
     // 关闭时统一注销，避免监听器泄漏。
     _registerClickOutside(panel, closeFn) {
       var clickOutside = function (e) {
-        if (!panel.contains(e.target)) {
-          closeFn();
-        }
+        if (panel.contains(e.target)) return;
+        // 面板边缘留 8px 容错：点击翻页按钮时轻微点偏不应直接把面板关掉
+        try {
+          var r = panel.getBoundingClientRect();
+          var x = e.clientX;
+          var y = e.clientY;
+          if (typeof x === 'number' && typeof y === 'number' &&
+              x >= r.left - 8 && x <= r.right + 8 &&
+              y >= r.top - 8 && y <= r.bottom + 8) {
+            return;
+          }
+        } catch (err) { /* 忽略不支持 rect 的环境 */ }
+        closeFn();
       };
       panel._bdsClickOutside = clickOutside;
       setTimeout(function () {
@@ -756,92 +821,203 @@
 
     _panelEl: null,
 
-    showHistoryPanel(historyList, input, title) {
+    showHistoryPanel(historyList, input, title, initialQuery) {
       this.hideAllPanels();
-      title = title || '历史弹幕（最近 ' + CONFIG.HISTORY_PANEL_LIMIT + ' 条）';
+      var self = this;
+      var all = (historyList || []).slice();
+      var pageSize = CONFIG.HISTORY_PANEL_LIMIT;
+      var state = { query: initialQuery || '', page: 0, pages: 1 };
 
-      var shell = this._createPanelShell(title, function () { UI.hideHistoryPanel(); },
-        '↑↓ 选择 · Enter 填入 · Esc 关闭');
+      var shell = this._createPanelShell(title || '历史弹幕',
+        function () { UI.hideHistoryPanel(); },
+        '输入搜索 · ↑↓ 选择 · ←→ 翻页 · Enter 填入 · Esc 关闭');
       var panel = shell.panel;
       var body = shell.body;
-      var navItems = [];
+      panel.style.setProperty('max-height', 'min(560px, calc(100vh - 140px))', 'important');
 
-      if (historyList.length === 0) {
-        var emptyEl = document.createElement('div');
-        emptyEl.textContent = '暂无历史弹幕';
-        emptyEl.style.setProperty('color', UI._theme.textSecondary, 'important');
-        emptyEl.style.setProperty('text-align', 'center', 'important');
-        emptyEl.style.setProperty('padding', '16px 0', 'important');
-        body.appendChild(emptyEl);
-      } else {
-        for (var i = 0; i < historyList.length; i++) {
-          (function (text) {
-            var item = document.createElement('div');
-            UI._setPanelItemBase(item);
+      var search = this._makeSearchInput('搜索历史弹幕…');
+      search.value = state.query;
+      body.appendChild(search);
 
-            var applyHistoryItem = function () {
-              InputAdapter.setValue(input, text);
-              InputAdapter.moveCursorToEnd(input);
-              UI.hideHistoryPanel();
-              UI.showToast('已填入历史弹幕');
-            };
+      var listEl = document.createElement('div');
+      body.appendChild(listEl);
 
-            var num = document.createElement('span');
-            num.textContent = (i + 1) + '. ';
-            num.style.setProperty('color', UI._theme.textMuted, 'important');
-            num.style.setProperty('font-size', '11px', 'important');
-            num.style.setProperty('flex-shrink', '0', 'important');
-            num.style.setProperty('min-width', '24px', 'important');
-            item.appendChild(num);
+      var pager = document.createElement('div');
+      pager.style.setProperty('display', 'flex', 'important');
+      pager.style.setProperty('align-items', 'center', 'important');
+      pager.style.setProperty('justify-content', 'space-between', 'important');
+      pager.style.setProperty('gap', '8px', 'important');
+      pager.style.setProperty('margin-top', '8px', 'important');
+      pager.style.setProperty('font-size', '11.5px', 'important');
+      pager.style.setProperty('color', this._theme.textSecondary, 'important');
+      pager.style.setProperty('user-select', 'none', 'important');
 
-            var span = document.createElement('span');
-            span.textContent = text;
-            span.style.setProperty('cursor', 'pointer', 'important');
-            span.style.setProperty('word-break', 'break-word', 'important');
-            span.style.setProperty('color', UI._theme.textPrimary, 'important');
-            span.style.setProperty('font-size', '13.5px', 'important');
-            span.style.setProperty('line-height', '1.5', 'important');
-            span.style.setProperty('flex', '1', 'important');
-            item.appendChild(span);
+      var prevBtn = document.createElement('span');
+      prevBtn.textContent = '‹ 上一页';
+      prevBtn.style.setProperty('cursor', 'pointer', 'important');
+      prevBtn.style.setProperty('padding', '4px 10px', 'important');
+      prevBtn.style.setProperty('border-radius', '4px', 'important');
+      prevBtn.style.setProperty('min-width', '64px', 'important');
+      prevBtn.style.setProperty('text-align', 'center', 'important');
 
-            // 星标按钮
-            var star = document.createElement('span');
-            var isPinned = PinManager.isPinned(text);
-            star.textContent = isPinned ? '★' : '☆';
-            star.style.setProperty('font-size', '16px', 'important');
-            star.style.setProperty('cursor', 'pointer', 'important');
-            star.style.setProperty('padding', '0 6px', 'important');
-            star.style.setProperty('flex-shrink', '0', 'important');
-            star.style.setProperty('color', isPinned ? UI._theme.starGold : UI._theme.textMuted, 'important');
-            star.style.setProperty('transition', 'color 0.2s, transform 0.15s', 'important');
-            star.style.setProperty('user-select', 'none', 'important');
-            star.addEventListener('mouseenter', function () {
-              star.style.setProperty('transform', 'scale(1.2)', 'important');
-            });
-            star.addEventListener('mouseleave', function () {
-              star.style.setProperty('transform', 'scale(1)', 'important');
-            });
-            star.addEventListener('click', function (e) {
-              e.stopPropagation();
-              var nowPinned = PinManager.togglePin(text);
-              star.textContent = nowPinned ? '★' : '☆';
-              star.style.setProperty('color', nowPinned ? UI._theme.starGold : UI._theme.textMuted, 'important');
-            });
-            item.appendChild(star);
+      var pageLabel = document.createElement('span');
+      pageLabel.style.setProperty('flex', '1', 'important');
+      pageLabel.style.setProperty('text-align', 'center', 'important');
 
-            item.addEventListener('click', function () {
-              applyHistoryItem();
-            });
-            navItems.push({ el: item, apply: applyHistoryItem });
-            body.appendChild(item);
-          })(historyList[i]);
+      var nextBtn = document.createElement('span');
+      nextBtn.textContent = '下一页 ›';
+      nextBtn.style.setProperty('cursor', 'pointer', 'important');
+      nextBtn.style.setProperty('padding', '4px 10px', 'important');
+      nextBtn.style.setProperty('border-radius', '4px', 'important');
+      nextBtn.style.setProperty('min-width', '64px', 'important');
+      nextBtn.style.setProperty('text-align', 'center', 'important');
+
+      pager.appendChild(prevBtn);
+      pager.appendChild(pageLabel);
+      pager.appendChild(nextBtn);
+      body.appendChild(pager);
+
+      function render() {
+        var q = state.query.trim().toLowerCase();
+        var items = [];
+        for (var i = 0; i < all.length; i++) {
+          if (!q || all[i].toLowerCase().indexOf(q) !== -1) items.push(all[i]);
+        }
+
+        var pages = Math.max(1, Math.ceil(items.length / pageSize));
+        if (state.page >= pages) state.page = pages - 1;
+        if (state.page < 0) state.page = 0;
+        state.pages = pages;
+        var start = state.page * pageSize;
+        var pageItems = items.slice(start, start + pageSize);
+
+        while (listEl.firstChild) listEl.removeChild(listEl.firstChild);
+        var navItems = [];
+
+        if (items.length === 0) {
+          var emptyEl = document.createElement('div');
+          emptyEl.textContent = all.length === 0 ? '暂无历史弹幕' : '没有匹配的历史弹幕';
+          emptyEl.style.setProperty('color', UI._theme.textSecondary, 'important');
+          emptyEl.style.setProperty('text-align', 'center', 'important');
+          emptyEl.style.setProperty('padding', '16px 0', 'important');
+          listEl.appendChild(emptyEl);
+        } else {
+          for (var j = 0; j < pageItems.length; j++) {
+            (function (text, rank) {
+              var item = document.createElement('div');
+              UI._setPanelItemBase(item);
+
+              var applyHistoryItem = function () {
+                InputAdapter.setValue(input, text);
+                InputAdapter.moveCursorToEnd(input);
+                UI.hideHistoryPanel();
+                UI.showToast('已填入历史弹幕');
+              };
+
+              var num = document.createElement('span');
+              num.textContent = rank + '. ';
+              num.style.setProperty('color', UI._theme.textMuted, 'important');
+              num.style.setProperty('font-size', '11px', 'important');
+              num.style.setProperty('flex-shrink', '0', 'important');
+              num.style.setProperty('min-width', '28px', 'important');
+              item.appendChild(num);
+
+              var span = document.createElement('span');
+              span.textContent = text;
+              span.style.setProperty('cursor', 'pointer', 'important');
+              span.style.setProperty('word-break', 'break-word', 'important');
+              span.style.setProperty('color', UI._theme.textPrimary, 'important');
+              span.style.setProperty('font-size', '13.5px', 'important');
+              span.style.setProperty('line-height', '1.5', 'important');
+              span.style.setProperty('flex', '1', 'important');
+              item.appendChild(span);
+
+              var star = document.createElement('span');
+              var isPinned = PinManager.isPinned(text);
+              star.textContent = isPinned ? '★' : '☆';
+              star.style.setProperty('font-size', '16px', 'important');
+              star.style.setProperty('cursor', 'pointer', 'important');
+              star.style.setProperty('padding', '0 6px', 'important');
+              star.style.setProperty('flex-shrink', '0', 'important');
+              star.style.setProperty('color', isPinned ? UI._theme.starGold : UI._theme.textMuted, 'important');
+              star.style.setProperty('transition', 'color 0.2s, transform 0.15s', 'important');
+              star.style.setProperty('user-select', 'none', 'important');
+              star.addEventListener('mouseenter', function () {
+                star.style.setProperty('transform', 'scale(1.2)', 'important');
+              });
+              star.addEventListener('mouseleave', function () {
+                star.style.setProperty('transform', 'scale(1)', 'important');
+              });
+              star.addEventListener('click', function (e) {
+                e.stopPropagation();
+                var nowPinned = PinManager.togglePin(text);
+                star.textContent = nowPinned ? '★' : '☆';
+                star.style.setProperty('color', nowPinned ? UI._theme.starGold : UI._theme.textMuted, 'important');
+              });
+              item.appendChild(star);
+
+              item.addEventListener('click', function () {
+                applyHistoryItem();
+              });
+              navItems.push({ el: item, apply: applyHistoryItem });
+              listEl.appendChild(item);
+            })(pageItems[j], start + j + 1);
+          }
+        }
+
+        self._setNav(navItems);
+        pageLabel.textContent = items.length === 0
+          ? '共 0 条'
+          : '第 ' + (start + 1) + '–' + Math.min(start + pageSize, items.length) + ' 条 / 共 ' + items.length + ' 条';
+
+        var arrowDisplay = pages > 1 ? 'inline' : 'none';
+        var prevOpacity = state.page > 0 ? '1' : '0.3';
+        var nextOpacity = state.page < pages - 1 ? '1' : '0.3';
+        prevBtn.style.setProperty('display', arrowDisplay, 'important');
+        nextBtn.style.setProperty('display', arrowDisplay, 'important');
+        prevBtn.style.setProperty('opacity', prevOpacity, 'important');
+        nextBtn.style.setProperty('opacity', nextOpacity, 'important');
+      }
+
+      function go(delta) {
+        var next = state.page + delta;
+        if (next < 0 || next >= state.pages) return;
+        state.page = next;
+        render();
+        try {
+          search.focus({ preventScroll: true });
+        } catch (e) {
+          search.focus();
         }
       }
 
-      this._setNav(navItems);
+      // 供键盘 ←/→ 翻页使用
+      panel._bdsFlipPage = go;
+
+      search.addEventListener('input', function () {
+        state.query = search.value;
+        state.page = 0;
+        render();
+      });
+      prevBtn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        go(-1);
+      });
+      nextBtn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        go(1);
+      });
+
+      render();
       document.body.appendChild(panel);
       this._panelEl = panel;
+      panel._restoreFocus = input;
       this._registerClickOutside(panel, function () { UI.hideHistoryPanel(); });
+      try {
+        search.focus({ preventScroll: true });
+      } catch (e) {
+        search.focus();
+      }
     },
 
     hideHistoryPanel() {
@@ -851,138 +1027,202 @@
       if (panel._bdsClickOutside) {
         document.removeEventListener('click', panel._bdsClickOutside, true);
       }
+      var restore = panel._restoreFocus;
+      var shouldRestore = restore && (document.activeElement === document.body || panel.contains(document.activeElement));
       panel.remove();
       this._panelEl = null;
+      if (shouldRestore && typeof restore.focus === 'function') {
+        try {
+          restore.focus();
+        } catch (e) { /* ignore */ }
+      }
     },
 
     _pinsPanelEl: null,
 
     showPinsPanel(input) {
       this.hideAllPanels();
-      var pins = PinManager.getAll();
+      var self = this;
+      var state = { query: '' };
 
-      var shell = this._createPanelShell('收藏列表（' + pins.length + ' 条）',
-        function () { UI.hidePinsPanel(); }, '↑↓ 选择 · Enter 填入 · Esc 关闭');
+      var shell = this._createPanelShell('收藏列表',
+        function () { UI.hidePinsPanel(); },
+        '输入搜索 · ↑↓ 选择 · Enter 填入 · Esc 关闭');
       var panel = shell.panel;
       var body = shell.body;
-      var navItems = [];
 
-      if (pins.length === 0) {
-        var emptyEl = document.createElement('div');
-        emptyEl.textContent = '暂无收藏';
-        emptyEl.style.setProperty('color', UI._theme.textSecondary, 'important');
-        emptyEl.style.setProperty('text-align', 'center', 'important');
-        emptyEl.style.setProperty('padding', '16px 0', 'important');
-        body.appendChild(emptyEl);
-      } else {
-        for (var i = 0; i < pins.length; i++) {
-          (function (index, text) {
-            var item = document.createElement('div');
-            UI._setPanelItemBase(item);
+      var search = this._makeSearchInput('搜索收藏…');
+      body.appendChild(search);
 
-            var applyPinItem = function () {
-              InputAdapter.setValue(input, text);
-              InputAdapter.moveCursorToEnd(input);
-              UI.hidePinsPanel();
-              UI.showToast('已填入收藏弹幕');
-            };
+      var listEl = document.createElement('div');
+      body.appendChild(listEl);
 
-            // 序号 badge
-            var badge = document.createElement('span');
-            badge.textContent = '#' + (index + 1);
-            badge.style.setProperty('flex-shrink', '0', 'important');
-            badge.style.setProperty('margin-right', '8px', 'important');
-            badge.style.setProperty('font-size', '11px', 'important');
-            badge.style.setProperty('font-weight', '600', 'important');
-            badge.style.setProperty('color', UI._theme.accent, 'important');
-            badge.style.setProperty('background', 'rgba(0,161,214,0.12)', 'important');
-            badge.style.setProperty('border-radius', '4px', 'important');
-            badge.style.setProperty('padding', '2px 8px', 'important');
-            badge.style.setProperty('min-width', '30px', 'important');
-            badge.style.setProperty('text-align', 'center', 'important');
-            item.appendChild(badge);
+      var countEl = document.createElement('div');
+      countEl.style.setProperty('margin-top', '8px', 'important');
+      countEl.style.setProperty('font-size', '11.5px', 'important');
+      countEl.style.setProperty('color', this._theme.textMuted, 'important');
+      countEl.style.setProperty('text-align', 'right', 'important');
+      body.appendChild(countEl);
 
-            // 文本
-            var span = document.createElement('span');
-            span.textContent = text;
-            span.style.setProperty('cursor', 'pointer', 'important');
-            span.style.setProperty('word-break', 'break-word', 'important');
-            span.style.setProperty('color', UI._theme.textPrimary, 'important');
-            span.style.setProperty('font-size', '13.5px', 'important');
-            span.style.setProperty('line-height', '1.5', 'important');
-            span.style.setProperty('flex', '1', 'important');
-            span.addEventListener('click', applyPinItem);
-            item.appendChild(span);
-
-            // 操作按钮
-            var actions = document.createElement('span');
-            actions.style.setProperty('flex-shrink', '0', 'important');
-            actions.style.setProperty('display', 'flex', 'important');
-            actions.style.setProperty('gap', '4px', 'important');
-            actions.style.setProperty('margin-left', '10px', 'important');
-
-            function makeBtn(ch, title) {
-              var btn = document.createElement('span');
-              btn.textContent = ch;
-              btn.title = title;
-              btn.style.setProperty('cursor', 'pointer', 'important');
-              btn.style.setProperty('font-size', '11px', 'important');
-              btn.style.setProperty('color', UI._theme.textSecondary, 'important');
-              btn.style.setProperty('width', '24px', 'important');
-              btn.style.setProperty('height', '24px', 'important');
-              btn.style.setProperty('display', 'inline-flex', 'important');
-              btn.style.setProperty('align-items', 'center', 'important');
-              btn.style.setProperty('justify-content', 'center', 'important');
-              btn.style.setProperty('border-radius', '5px', 'important');
-              btn.style.setProperty('background', 'rgba(255,255,255,0.06)', 'important');
-              btn.style.setProperty('user-select', 'none', 'important');
-              btn.style.setProperty('transition', 'background 0.15s', 'important');
-              btn.addEventListener('mouseenter', function () {
-                btn.style.setProperty('background', 'rgba(255,255,255,0.15)', 'important');
-                btn.style.setProperty('color', '#e0e0e0', 'important');
-              });
-              btn.addEventListener('mouseleave', function () {
-                btn.style.setProperty('background', 'rgba(255,255,255,0.06)', 'important');
-                btn.style.setProperty('color', UI._theme.textSecondary, 'important');
-              });
-              return btn;
-            }
-
-            var upBtn = makeBtn('↑', '上移');
-            upBtn.addEventListener('click', function (e) {
-              e.stopPropagation();
-              PinManager.moveUp(index);
-              UI.showPinsPanel(input);
-            });
-            actions.appendChild(upBtn);
-
-            var downBtn = makeBtn('↓', '下移');
-            downBtn.addEventListener('click', function (e) {
-              e.stopPropagation();
-              PinManager.moveDown(index);
-              UI.showPinsPanel(input);
-            });
-            actions.appendChild(downBtn);
-
-            var delBtn = makeBtn('✕', '删除');
-            delBtn.addEventListener('click', function (e) {
-              e.stopPropagation();
-              PinManager.remove(index);
-              UI.showPinsPanel(input);
-            });
-            actions.appendChild(delBtn);
-
-            item.appendChild(actions);
-            navItems.push({ el: item, apply: applyPinItem });
-            body.appendChild(item);
-          })(i, pins[i]);
+      function afterMutation() {
+        render();
+        try {
+          search.focus({ preventScroll: true });
+        } catch (e) {
+          search.focus();
         }
       }
 
-      this._setNav(navItems);
+      function render() {
+        var pins = PinManager.getAll();
+        var q = state.query.trim().toLowerCase();
+        var entries = [];
+        for (var i = 0; i < pins.length; i++) {
+          if (!q || pins[i].toLowerCase().indexOf(q) !== -1) {
+            entries.push({ index: i, text: pins[i] });
+          }
+        }
+
+        while (listEl.firstChild) listEl.removeChild(listEl.firstChild);
+        var navItems = [];
+
+        if (pins.length === 0) {
+          var emptyEl = document.createElement('div');
+          emptyEl.textContent = '暂无收藏';
+          emptyEl.style.setProperty('color', UI._theme.textSecondary, 'important');
+          emptyEl.style.setProperty('text-align', 'center', 'important');
+          emptyEl.style.setProperty('padding', '16px 0', 'important');
+          listEl.appendChild(emptyEl);
+        } else if (entries.length === 0) {
+          var noMatchEl = document.createElement('div');
+          noMatchEl.textContent = '没有匹配的收藏';
+          noMatchEl.style.setProperty('color', UI._theme.textSecondary, 'important');
+          noMatchEl.style.setProperty('text-align', 'center', 'important');
+          noMatchEl.style.setProperty('padding', '16px 0', 'important');
+          listEl.appendChild(noMatchEl);
+        } else {
+          for (var j = 0; j < entries.length; j++) {
+            (function (entry) {
+              var item = document.createElement('div');
+              UI._setPanelItemBase(item);
+
+              var applyPinItem = function () {
+                InputAdapter.setValue(input, entry.text);
+                InputAdapter.moveCursorToEnd(input);
+                UI.hidePinsPanel();
+                UI.showToast('已填入收藏弹幕');
+              };
+
+              var badge = document.createElement('span');
+              badge.textContent = '#' + (entry.index + 1);
+              badge.style.setProperty('flex-shrink', '0', 'important');
+              badge.style.setProperty('margin-right', '8px', 'important');
+              badge.style.setProperty('font-size', '11px', 'important');
+              badge.style.setProperty('font-weight', '600', 'important');
+              badge.style.setProperty('color', UI._theme.accent, 'important');
+              badge.style.setProperty('background', 'rgba(0,161,214,0.12)', 'important');
+              badge.style.setProperty('border-radius', '4px', 'important');
+              badge.style.setProperty('padding', '2px 8px', 'important');
+              badge.style.setProperty('min-width', '30px', 'important');
+              badge.style.setProperty('text-align', 'center', 'important');
+              item.appendChild(badge);
+
+              var span = document.createElement('span');
+              span.textContent = entry.text;
+              span.style.setProperty('cursor', 'pointer', 'important');
+              span.style.setProperty('word-break', 'break-word', 'important');
+              span.style.setProperty('color', UI._theme.textPrimary, 'important');
+              span.style.setProperty('font-size', '13.5px', 'important');
+              span.style.setProperty('line-height', '1.5', 'important');
+              span.style.setProperty('flex', '1', 'important');
+              span.addEventListener('click', applyPinItem);
+              item.appendChild(span);
+
+              var actions = document.createElement('span');
+              actions.style.setProperty('flex-shrink', '0', 'important');
+              actions.style.setProperty('display', 'flex', 'important');
+              actions.style.setProperty('gap', '4px', 'important');
+              actions.style.setProperty('margin-left', '10px', 'important');
+
+              function makeBtn(ch, title) {
+                var btn = document.createElement('span');
+                btn.textContent = ch;
+                btn.title = title;
+                btn.style.setProperty('cursor', 'pointer', 'important');
+                btn.style.setProperty('font-size', '11px', 'important');
+                btn.style.setProperty('color', UI._theme.textSecondary, 'important');
+                btn.style.setProperty('width', '24px', 'important');
+                btn.style.setProperty('height', '24px', 'important');
+                btn.style.setProperty('display', 'inline-flex', 'important');
+                btn.style.setProperty('align-items', 'center', 'important');
+                btn.style.setProperty('justify-content', 'center', 'important');
+                btn.style.setProperty('border-radius', '5px', 'important');
+                btn.style.setProperty('background', 'rgba(255,255,255,0.06)', 'important');
+                btn.style.setProperty('user-select', 'none', 'important');
+                btn.style.setProperty('transition', 'background 0.15s', 'important');
+                btn.addEventListener('mouseenter', function () {
+                  btn.style.setProperty('background', 'rgba(255,255,255,0.15)', 'important');
+                  btn.style.setProperty('color', '#e0e0e0', 'important');
+                });
+                btn.addEventListener('mouseleave', function () {
+                  btn.style.setProperty('background', 'rgba(255,255,255,0.06)', 'important');
+                  btn.style.setProperty('color', UI._theme.textSecondary, 'important');
+                });
+                return btn;
+              }
+
+              var upBtn = makeBtn('↑', '上移');
+              upBtn.addEventListener('click', function (e) {
+                e.stopPropagation();
+                PinManager.moveUp(entry.index);
+                afterMutation();
+              });
+              actions.appendChild(upBtn);
+
+              var downBtn = makeBtn('↓', '下移');
+              downBtn.addEventListener('click', function (e) {
+                e.stopPropagation();
+                PinManager.moveDown(entry.index);
+                afterMutation();
+              });
+              actions.appendChild(downBtn);
+
+              var delBtn = makeBtn('✕', '删除');
+              delBtn.addEventListener('click', function (e) {
+                e.stopPropagation();
+                PinManager.remove(entry.index);
+                afterMutation();
+              });
+              actions.appendChild(delBtn);
+
+              item.appendChild(actions);
+              navItems.push({ el: item, apply: applyPinItem });
+              listEl.appendChild(item);
+            })(entries[j]);
+          }
+        }
+
+        self._setNav(navItems);
+        countEl.textContent = q
+          ? '匹配 ' + entries.length + ' / ' + pins.length + ' 条'
+          : '共 ' + pins.length + ' 条';
+      }
+
+      search.addEventListener('input', function () {
+        state.query = search.value;
+        render();
+      });
+
+      render();
       document.body.appendChild(panel);
       this._pinsPanelEl = panel;
+      panel._restoreFocus = input;
       this._registerClickOutside(panel, function () { UI.hidePinsPanel(); });
+      try {
+        search.focus({ preventScroll: true });
+      } catch (e) {
+        search.focus();
+      }
     },
 
     hidePinsPanel() {
@@ -992,8 +1232,15 @@
       if (panel._bdsClickOutside) {
         document.removeEventListener('click', panel._bdsClickOutside, true);
       }
+      var restore = panel._restoreFocus;
+      var shouldRestore = restore && (document.activeElement === document.body || panel.contains(document.activeElement));
       panel.remove();
       this._pinsPanelEl = null;
+      if (shouldRestore && typeof restore.focus === 'function') {
+        try {
+          restore.focus();
+        } catch (e) { /* ignore */ }
+      }
     },
 
     _helpPanelEl: null,
@@ -1003,17 +1250,18 @@
       var shell = this._createPanelShell('命令帮助', function () { UI.hideHelpPanel(); }, 'Esc 关闭');
       var body = shell.body;
       var rows = [
-        ['/his', '查看最近历史弹幕'],
+        ['/his', '查看历史（支持搜索、翻页）'],
         ['/pins', '查看收藏列表'],
         ['/pin 内容', '收藏一条弹幕'],
         ['#N', '发送第 N 条收藏（如 #1）'],
-        ['!关键词', '搜索历史弹幕'],
+        ['!关键词', '打开历史并搜索关键词'],
         ['//文本', '发送以 / 开头的原文（去掉一个 /）'],
         ['/clear', '清空本房间历史'],
         ['/debug', '输出输入框诊断信息到控制台'],
-        ['/settings', '打开设置'],
+        ['/settings', '打开设置（/set 同效）'],
         ['/help', '显示本帮助'],
         ['↑ / ↓', '在输入框内浏览历史'],
+        ['← / →', '在历史面板翻页（搜索为空时）'],
         ['Ctrl+U', '清空输入框'],
       ];
 
@@ -1062,7 +1310,7 @@
     showSettingsPanel(input) {
       this.hideAllPanels();
       var shell = this._createPanelShell('设置', function () { UI.hideSettingsPanel(); },
-        '↑↓ 选择 · Enter 切换 · Esc 关闭');
+        '↑↓ 选择 · Enter 调整 · Esc 关闭');
       var body = shell.body;
       var navItems = [];
 
@@ -1092,22 +1340,83 @@
           left.appendChild(desc);
           row.appendChild(left);
 
-          var on = Settings.get(def.key);
-          var state = document.createElement('span');
-          state.textContent = on ? '开' : '关';
-          state.style.setProperty('flex-shrink', '0', 'important');
-          state.style.setProperty('margin-left', '12px', 'important');
-          state.style.setProperty('padding', '2px 10px', 'important');
-          state.style.setProperty('border-radius', '10px', 'important');
-          state.style.setProperty('font-size', '12px', 'important');
-          state.style.setProperty('color', on ? '#0b0b0b' : UI._theme.textSecondary, 'important');
-          state.style.setProperty('background', on ? UI._theme.accent : 'rgba(255,255,255,0.08)', 'important');
-          row.appendChild(state);
+          var apply;
 
-          var apply = function () {
-            Settings.toggle(def.key);
-            UI.showSettingsPanel(input);
-          };
+          if (def.type === 'number') {
+            var controls = document.createElement('span');
+            controls.style.setProperty('display', 'flex', 'important');
+            controls.style.setProperty('align-items', 'center', 'important');
+            controls.style.setProperty('gap', '6px', 'important');
+            controls.style.setProperty('flex-shrink', '0', 'important');
+            controls.style.setProperty('margin-left', '12px', 'important');
+
+            function makeStepBtn(label) {
+              var btn = document.createElement('span');
+              btn.textContent = label;
+              btn.style.setProperty('cursor', 'pointer', 'important');
+              btn.style.setProperty('width', '22px', 'important');
+              btn.style.setProperty('height', '22px', 'important');
+              btn.style.setProperty('display', 'inline-flex', 'important');
+              btn.style.setProperty('align-items', 'center', 'important');
+              btn.style.setProperty('justify-content', 'center', 'important');
+              btn.style.setProperty('border-radius', '5px', 'important');
+              btn.style.setProperty('background', 'rgba(255,255,255,0.08)', 'important');
+              btn.style.setProperty('font-size', '13px', 'important');
+              btn.style.setProperty('color', UI._theme.textPrimary, 'important');
+              btn.style.setProperty('user-select', 'none', 'important');
+              return btn;
+            }
+
+            var minusBtn = makeStepBtn('−');
+            var valueEl = document.createElement('span');
+            valueEl.textContent = Settings.get(def.key);
+            valueEl.style.setProperty('min-width', '34px', 'important');
+            valueEl.style.setProperty('text-align', 'center', 'important');
+            valueEl.style.setProperty('font-size', '13px', 'important');
+            valueEl.style.setProperty('font-weight', '600', 'important');
+            valueEl.style.setProperty('color', UI._theme.accent, 'important');
+            var plusBtn = makeStepBtn('+');
+
+            var adjust = function (delta) {
+              Settings.set(def.key, Settings.get(def.key) + delta);
+              UI.showSettingsPanel(input);
+              UI.showToast('历史面板显示：' + Settings.get(def.key) + ' 条');
+            };
+
+            minusBtn.addEventListener('click', function (e) {
+              e.stopPropagation();
+              adjust(-def.step);
+            });
+            plusBtn.addEventListener('click', function (e) {
+              e.stopPropagation();
+              adjust(def.step);
+            });
+
+            controls.appendChild(minusBtn);
+            controls.appendChild(valueEl);
+            controls.appendChild(plusBtn);
+            row.appendChild(controls);
+
+            apply = function () { adjust(def.step); };
+          } else {
+            var on = Settings.get(def.key);
+            var stateEl = document.createElement('span');
+            stateEl.textContent = on ? '开' : '关';
+            stateEl.style.setProperty('flex-shrink', '0', 'important');
+            stateEl.style.setProperty('margin-left', '12px', 'important');
+            stateEl.style.setProperty('padding', '2px 10px', 'important');
+            stateEl.style.setProperty('border-radius', '10px', 'important');
+            stateEl.style.setProperty('font-size', '12px', 'important');
+            stateEl.style.setProperty('color', on ? '#0b0b0b' : UI._theme.textSecondary, 'important');
+            stateEl.style.setProperty('background', on ? UI._theme.accent : 'rgba(255,255,255,0.08)', 'important');
+            row.appendChild(stateEl);
+
+            apply = function () {
+              Settings.toggle(def.key);
+              UI.showSettingsPanel(input);
+            };
+          }
+
           row.addEventListener('click', apply);
           navItems.push({ el: row, apply: apply });
           body.appendChild(row);
@@ -1476,6 +1785,8 @@
 
     // 面板打开时优先处理面板自身：Esc 关闭、↑↓ 选择、Enter 应用
     if (UI.hasOpenPanel()) {
+      // 搜索框里用输入法选词时，方向键/Enter 属于 IME，不要拦截
+      if (e.isComposing) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -1487,6 +1798,17 @@
         e.preventDefault();
         e.stopImmediatePropagation();
         UI.navMove(e.key === 'ArrowDown' ? 1 : -1);
+        return;
+      }
+      // 历史面板 ←/→ 翻页；搜索框有内容时让方向键正常移动光标
+      var historyPanel = UI._panelEl;
+      if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') &&
+          historyPanel && historyPanel._bdsFlipPage &&
+          !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey &&
+          !(activeEl && activeEl.tagName === 'INPUT' && activeEl.value !== '')) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        historyPanel._bdsFlipPage(e.key === 'ArrowRight' ? 1 : -1);
         return;
       }
       if (e.key === 'Enter' && UI.navApply()) {
@@ -1571,8 +1893,8 @@
         return;
       }
 
-      // /settings
-      if (trimmed === '/settings') {
+      // /settings 或 /set
+      if (trimmed === '/settings' || trimmed === '/set') {
         e.preventDefault();
         e.stopImmediatePropagation();
         InputAdapter.clear(activeEl);
@@ -1620,9 +1942,9 @@
         e.stopImmediatePropagation();
         InputAdapter.clear(activeEl);
         UI.hideHistoryPanel();
-        var recent = HistoryManager.getRecent();
-        UI.showHistoryPanel(recent, activeEl, '历史弹幕（最近 ' + CONFIG.HISTORY_PANEL_LIMIT + ' 条）');
-        if (recent.length === 0) UI.showToast('暂无历史弹幕');
+        var allHistory = HistoryManager.getAll();
+        UI.showHistoryPanel(allHistory, activeEl, '历史弹幕');
+        if (allHistory.length === 0) UI.showToast('暂无历史弹幕');
         return;
       }
 
@@ -1644,13 +1966,11 @@
         InputAdapter.clear(activeEl);
         var keyword = trimmed.slice(1).trim();
         if (!keyword) return;
+        var allHistory = HistoryManager.getAll();
         var matches = HistoryManager.searchAll(keyword);
         UI.hideHistoryPanel();
-        if (matches.length > 0) {
-          UI.showHistoryPanel(matches, activeEl, '搜索 "' + keyword + '"（' + matches.length + ' 条匹配）');
-        } else {
-          UI.showToast('未找到匹配历史：' + keyword);
-        }
+        if (matches.length === 0) UI.showToast('未找到匹配历史：' + keyword);
+        UI.showHistoryPanel(allHistory, activeEl, '搜索 "' + keyword + '"', keyword);
         return;
       }
 
@@ -1760,9 +2080,9 @@
       installKeyHandler();
       resolveKnownInput(true);
       watchKnownInput();
-      console.log(LOG_PREFIX, 'v0.2.2 启动完成，房间 ' + getRoomId() +
-        '，历史 ' + HistoryManager.length + ' 条，收藏 ' + PinManager._pins.length +
-        ' 条，发送确认=' + (Settings.get('confirmSend') ? '开' : '关'));
+      console.log(LOG_PREFIX, 'v0.2.3 启动完成，房间 ' + getRoomId() +
+        '，历史 ' + HistoryManager.length + ' 条（面板显示最近 ' + Settings.get('historyLimit') + ' 条），收藏 ' +
+        PinManager._pins.length + ' 条，发送确认=' + (Settings.get('confirmSend') ? '开' : '关'));
       UI.showToast('Danmaku Shell 已就绪');
     } catch (e) {
       console.error(LOG_PREFIX, '启动失败：', e);
