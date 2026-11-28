@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili Live Danmaku Shell
 // @namespace    https://github.com/ArteM1s-wxk/BiliBili-Live-Enhance
-// @version      1.0.0
+// @version      1.0.2
 // @description  为 Bilibili 直播间弹幕输入框增加类 Shell 的历史记录、搜索翻页、收藏标签、快捷补全与快捷编辑功能
 // @author       ArteM1s-wxk
 // @license      MIT
@@ -140,7 +140,7 @@
   function buildExportPayload() {
     return {
       app: 'bili-live-danmaku-shell',
-      version: '1.0.0',
+      version: '1.0.2',
       exportedAt: new Date().toISOString(),
       roomId: getRoomId(),
       history: HistoryManager.toExport(),
@@ -300,10 +300,22 @@
       options: [
         { value: 'history', label: '历史' },
         { value: 'pins', label: '收藏' },
+        { value: 'both', label: '历史+收藏' },
         { value: 'off', label: '关闭' },
       ],
       label: '输入时快捷补全',
-      desc: '输入 2 个字后显示匹配候选；Tab 或点击填入，Esc 关闭；不会自动发送',
+      desc: '输入 2 个字后显示匹配候选；Tab 或点击填入，Esc 关闭；方向键优先级见下一项',
+    },
+    {
+      key: 'arrowPriority',
+      type: 'enum',
+      default: 'history',
+      options: [
+        { value: 'history', label: '历史优先' },
+        { value: 'suggest', label: '候选优先' },
+      ],
+      label: '候选浮层方向键优先级',
+      desc: '历史优先：↑↓ 翻历史，Alt+↑↓ 选候选；候选优先：↑↓ 选候选，Alt+↑↓ 翻历史',
     },
   ];
 
@@ -331,7 +343,7 @@
   }
 
   const Settings = {
-    _data: { confirmSend: true, historyLimit: 100, inlineSuggest: 'history' },
+    _data: { confirmSend: true, historyLimit: 100, inlineSuggest: 'history', arrowPriority: 'history' },
 
     load() {
       try {
@@ -2242,8 +2254,9 @@
         ['/debug', '输出输入框诊断信息到控制台'],
         ['/settings', '打开设置（/set 同效）'],
         ['/help', '显示本帮助'],
-        ['↑ / ↓', '在输入框内浏览历史'],
-        ['Tab', '候选浮层打开时填入候选（来源在 /settings 切换）'],
+        ['↑ / ↓', '翻历史；候选优先模式下选候选'],
+        ['Alt+↑/↓', '历史优先模式下选候选；候选优先模式下翻历史'],
+        ['Tab', '填入当前候选'],
         ['← / →', '面板翻页（历史）或切换标签筛选（收藏）'],
         ['Ctrl+U', '清空输入框'],
       ];
@@ -2627,6 +2640,9 @@
     _input: null,
     _accepting: false,
     _composing: false,
+    // Esc 明确关闭后，直到下一次真实输入前不再弹出；
+    // 历史回填触发的刷新也要尊重这个状态。
+    _dismissed: false,
 
     init() {
       var self = this;
@@ -2635,6 +2651,7 @@
         if (!target || !isDanmakuInput(target)) return;
         if (self._composing) return;
         if (InputAdapter.isSetting()) { self.hide(); return; }
+        self._dismissed = false;
         self._input = target;
         self._refresh();
       }, true);
@@ -2669,6 +2686,31 @@
 
     _mode() {
       return Settings.get('inlineSuggest') || 'off';
+    },
+
+    _priority() {
+      return Settings.get('arrowPriority') || 'history';
+    },
+
+    isVisible() {
+      return this._visible;
+    },
+
+    // 候选优先时，翻历史改用 Alt+↑/↓
+    historyViaAlt() {
+      return this._visible && this._priority() === 'suggest';
+    },
+
+    // 候选优先时，↑/↓ 属于候选而不是历史
+    candidatesUseArrows() {
+      return this._priority() === 'suggest';
+    },
+
+    // 历史回填后按当前内容重算候选；用户已按 Esc 关闭时保持关闭
+    refresh(input) {
+      if (!input || this._dismissed) return;
+      this._input = input;
+      this._refresh();
     },
 
     _ensureEl() {
@@ -2717,15 +2759,17 @@
       var low = query.toLowerCase();
       var pool = [];
       var i;
-      if (mode === 'pins') {
-        var pins = PinManager.getAll();
-        for (i = 0; i < pins.length; i++) {
-          pool.push({ text: pins[i].text, badge: '收藏' + (pins[i].tags.length ? ' · ' + pins[i].tags.join('/') : '') });
-        }
-      } else {
+      // 混合模式先放历史再放收藏：同文本时优先保留“历史”来源
+      if (mode === 'history' || mode === 'both') {
         var history = HistoryManager.getAll();
         for (i = 0; i < history.length; i++) {
           pool.push({ text: history[i].text, badge: '历史' });
+        }
+      }
+      if (mode === 'pins' || mode === 'both') {
+        var pins = PinManager.getAll();
+        for (i = 0; i < pins.length; i++) {
+          pool.push({ text: pins[i].text, badge: '收藏' + (pins[i].tags.length ? ' · ' + pins[i].tags.join('/') : '') });
         }
       }
       var seen = {};
@@ -2759,6 +2803,8 @@
           row.style.setProperty('cursor', 'pointer', 'important');
           row.style.setProperty('font-size', '13px', 'important');
           row.style.setProperty('color', UI._theme.textPrimary, 'important');
+          // 候选行会被 ellipsis 截断，悬停时用原生 title 显示完整弹幕
+          row.title = item.text;
 
           var text = document.createElement('span');
           text.textContent = item.text;
@@ -2836,7 +2882,12 @@
         this.accept(this._index);
         return true;
       }
-      if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && plain) {
+      // 方向键优先级由设置决定：
+      //   历史优先（默认）：↑/↓ 翻历史，Alt+↑/↓ 选候选
+      //   候选优先：↑/↓ 选候选，Alt+↑/↓ 翻历史
+      var altOnly = e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey;
+      var suggestNav = this._priority() === 'suggest' ? plain : altOnly;
+      if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && suggestNav) {
         e.preventDefault();
         e.stopImmediatePropagation();
         var delta = e.key === 'ArrowDown' ? 1 : -1;
@@ -2848,6 +2899,7 @@
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopImmediatePropagation();
+        this._dismissed = true;
         this.hide();
         return true;
       }
@@ -3293,9 +3345,15 @@
     }
 
     // 方向键历史浏览
-    // Shift / Ctrl / Alt / Cmd 组合键交给浏览器，避免破坏文本选择与段落跳转
+    // Shift / Ctrl / Cmd 组合键交给浏览器，避免破坏文本选择与段落跳转
     if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
-      if (e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) return;
+      if (e.shiftKey || e.ctrlKey || e.metaKey) return;
+      if (e.altKey) {
+        // 候选优先模式下 Alt+↑/↓ 才是翻历史，其它情况留给浏览器
+        if (!InlineSuggest.historyViaAlt()) return;
+      } else if (InlineSuggest.isVisible() && InlineSuggest.candidatesUseArrows()) {
+        return; // 候选优先模式下 ↑/↓ 已归候选浮层
+      }
       if (HistoryManager.length === 0) return;
       var browsed = e.key === 'ArrowUp'
         ? HistoryManager.previous(text)
@@ -3305,6 +3363,8 @@
       e.stopImmediatePropagation();
       InputAdapter.setValue(activeEl, browsed);
       InputAdapter.moveCursorToEnd(activeEl);
+      // 历史回填后同步刷新候选：回填本身不该再触发弹窗，但浏览过程中要保持候选与内容一致
+      InlineSuggest.refresh(activeEl);
       return;
     }
 
@@ -3557,7 +3617,7 @@
       InlineSuggest.init();
       resolveKnownInput(true);
       watchKnownInput();
-      console.log(LOG_PREFIX, 'v1.0.0 启动完成，房间 ' + getRoomId() +
+      console.log(LOG_PREFIX, 'v1.0.2 启动完成，房间 ' + getRoomId() +
         '，历史 ' + HistoryManager.length + ' 条（面板显示最近 ' + Settings.get('historyLimit') + ' 条），收藏 ' +
         PinManager._pins.length + ' 条（' + PinManager.tagStats().length + ' 个标签），发送确认=' +
         (Settings.get('confirmSend') ? '开' : '关') + '，输入补全=' + Settings.get('inlineSuggest'));
