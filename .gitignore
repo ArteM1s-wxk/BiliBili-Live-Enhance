@@ -2,6 +2,7 @@
 node_modules/
 # project markdown
 PROJECT_SPEC.md
+CODE_REVIEW.md
 # test
 test.html
 # personal claude config
