@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili Live Danmaku Shell
 // @namespace    https://github.com/ArteM1s-wxk/BiliBili-Live-Enhance
-// @version      0.2.0
+// @version      0.2.1
 // @description  为 Bilibili 直播间弹幕输入框增加类 Shell 的历史记录与快捷编辑功能
 // @author       ArteM1s-wxk
 // @match        https://live.bilibili.com/*
@@ -45,6 +45,20 @@
 
   function storageKey(base) {
     return CONFIG.STORAGE_PREFIX + '_' + base + '_' + getRoomId();
+  }
+
+  // SPA 站内切换直播间不会刷新页面：storageKey 已经指向新房间，
+  // 但 Manager 内存里还是上一个房间的数据。所以每次交互前校验一次。
+  var _loadedRoomId = null;
+
+  function ensureRoomContext() {
+    var current = getRoomId();
+    if (current === _loadedRoomId) return;
+    _loadedRoomId = current;
+    HistoryManager.load();
+    PinManager.load();
+    UI.hideHistoryPanel();
+    UI.hidePinsPanel();
   }
 
   // ── InputAdapter ──────────────────────────────────────────────
@@ -113,6 +127,8 @@
     _history: [],
     _index: 0,
     _draft: '',
+    // 最近一次由脚本回填进输入框的历史文本，用于识别"用户中途手动改过输入"
+    _browseValue: null,
 
     load() {
       try {
@@ -128,6 +144,7 @@
       }
       this._index = this._history.length;
       this._draft = '';
+      this._browseValue = null;
     },
 
     persist() {
@@ -155,14 +172,25 @@
       this.persist();
       this._index = this._history.length;
       this._draft = '';
+      this._browseValue = null;
     },
 
     get length() {
       return this._history.length;
     },
 
+    // 浏览历史途中用户手动改了输入框：把当前内容当作新草稿，退出浏览态
+    _syncBrowse(currentValue) {
+      if (this._index < this._history.length && currentValue !== this._browseValue) {
+        this._index = this._history.length;
+        this._draft = currentValue || '';
+        this._browseValue = null;
+      }
+    },
+
     previous(currentValue) {
       if (this._history.length === 0) return null;
+      this._syncBrowse(currentValue);
       // 首次从底部进入历史浏览时保存草稿
       if (this._index === this._history.length) {
         this._draft = currentValue || '';
@@ -170,18 +198,22 @@
       if (this._index > 0) {
         this._index--;
       }
-      return this._history[this._index];
+      this._browseValue = this._history[this._index];
+      return this._browseValue;
     },
 
-    next() {
+    next(currentValue) {
       if (this._history.length === 0) return null;
-      if (this._index < this._history.length) {
-        this._index++;
-      }
+      this._syncBrowse(currentValue);
+      // 已在底部（未处于浏览态）：没有下一条，交给浏览器原生行为
+      if (this._index >= this._history.length) return null;
+      this._index++;
       if (this._index >= this._history.length) {
+        this._browseValue = this._draft;
         return this._draft;
       }
-      return this._history[this._index];
+      this._browseValue = this._history[this._index];
+      return this._browseValue;
     },
 
     search(keyword) {
@@ -211,6 +243,7 @@
       this._history = [];
       this._index = 0;
       this._draft = '';
+      this._browseValue = null;
       try {
         GM_setValue(storageKey('history'), []);
       } catch (e) {
@@ -543,25 +576,30 @@
         }
       }
 
+      document.body.appendChild(panel);
+      this._panelEl = panel;
+
       var clickOutside = function (e) {
         if (!panel.contains(e.target)) {
           UI.hideHistoryPanel();
-          document.removeEventListener('click', clickOutside, true);
         }
       };
+      // 监听器跟着面板实例走，关闭面板时统一注销，避免残留
+      panel._bdsClickOutside = clickOutside;
       setTimeout(function () {
+        if (!panel.parentNode) return; // 面板在定时器执行前已关闭
         document.addEventListener('click', clickOutside, true);
       }, 0);
-
-      document.body.appendChild(panel);
-      this._panelEl = panel;
     },
 
     hideHistoryPanel() {
-      if (this._panelEl) {
-        this._panelEl.remove();
-        this._panelEl = null;
+      var panel = this._panelEl;
+      if (!panel) return;
+      if (panel._bdsClickOutside) {
+        document.removeEventListener('click', panel._bdsClickOutside, true);
       }
+      panel.remove();
+      this._panelEl = null;
     },
 
     _pinsPanelEl: null,
@@ -683,25 +721,30 @@
         }
       }
 
+      document.body.appendChild(panel);
+      this._pinsPanelEl = panel;
+
       var clickOutside = function (e) {
         if (!panel.contains(e.target)) {
           UI.hidePinsPanel();
-          document.removeEventListener('click', clickOutside, true);
         }
       };
+      // 监听器跟着面板实例走，关闭面板时统一注销，避免残留
+      panel._bdsClickOutside = clickOutside;
       setTimeout(function () {
+        if (!panel.parentNode) return; // 面板在定时器执行前已关闭
         document.addEventListener('click', clickOutside, true);
       }, 0);
-
-      document.body.appendChild(panel);
-      this._pinsPanelEl = panel;
     },
 
     hidePinsPanel() {
-      if (this._pinsPanelEl) {
-        this._pinsPanelEl.remove();
-        this._pinsPanelEl = null;
+      var panel = this._pinsPanelEl;
+      if (!panel) return;
+      if (panel._bdsClickOutside) {
+        document.removeEventListener('click', panel._bdsClickOutside, true);
       }
+      panel.remove();
+      this._pinsPanelEl = null;
     },
   };
 
@@ -909,6 +952,8 @@
     var activeEl = document.activeElement;
     if (!looksLikeDanmakuInput(activeEl)) return;
 
+    ensureRoomContext();
+
     if (!_keySeen) {
       _keySeen = true;
       console.log(LOG_PREFIX, '首次截获按键 key=' + e.key +
@@ -920,37 +965,27 @@
 
     var text = InputAdapter.getValue(activeEl);
 
-    // Ctrl+U: 清空输入
-    if (e.ctrlKey && (e.key === 'u' || e.key === 'U')) {
+    // Ctrl+U / Cmd+U: 清空输入
+    if ((e.ctrlKey || e.metaKey) && (e.key === 'u' || e.key === 'U')) {
       e.preventDefault();
       e.stopImmediatePropagation();
       InputAdapter.clear(activeEl);
       return;
     }
 
-    // ArrowUp
-    if (e.key === 'ArrowUp') {
+    // 方向键历史浏览
+    // Shift / Ctrl / Alt / Cmd 组合键交给浏览器，避免破坏文本选择与段落跳转
+    if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+      if (e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) return;
       if (HistoryManager.length === 0) return;
+      var browsed = e.key === 'ArrowUp'
+        ? HistoryManager.previous(text)
+        : HistoryManager.next(text);
+      if (browsed === null) return; // 已在底部/没有下一条：保持原生行为，不清空输入
       e.preventDefault();
       e.stopImmediatePropagation();
-      var prev = HistoryManager.previous(text);
-      if (prev !== null) {
-        InputAdapter.setValue(activeEl, prev);
-        InputAdapter.moveCursorToEnd(activeEl);
-      }
-      return;
-    }
-
-    // ArrowDown
-    if (e.key === 'ArrowDown') {
-      if (HistoryManager.length === 0) return;
-      e.preventDefault();
-      e.stopImmediatePropagation();
-      var nextVal = HistoryManager.next();
-      if (nextVal !== null) {
-        InputAdapter.setValue(activeEl, nextVal);
-        InputAdapter.moveCursorToEnd(activeEl);
-      }
+      InputAdapter.setValue(activeEl, browsed);
+      InputAdapter.moveCursorToEnd(activeEl);
       return;
     }
 
@@ -990,6 +1025,7 @@
       if (trimmed === '/pins') {
         e.preventDefault();
         e.stopImmediatePropagation();
+        InputAdapter.clear(activeEl);
         UI.hidePinsPanel();
         UI.showPinsPanel(activeEl);
         return;
@@ -999,6 +1035,7 @@
       if (trimmed === '/his' || trimmed === '/history') {
         e.preventDefault();
         e.stopImmediatePropagation();
+        InputAdapter.clear(activeEl);
         UI.hideHistoryPanel();
         var recent = HistoryManager.getRecent();
         UI.showHistoryPanel(recent, activeEl, '历史弹幕（最近 ' + CONFIG.HISTORY_PANEL_LIMIT + ' 条）');
@@ -1020,6 +1057,7 @@
       if (trimmed.length > 1 && (trimmed.charAt(0) === '!' || trimmed.charAt(0) === '！')) {
         e.preventDefault();
         e.stopImmediatePropagation();
+        InputAdapter.clear(activeEl);
         var keyword = trimmed.slice(1).trim();
         if (!keyword) return;
         var matches = HistoryManager.searchAll(keyword);
@@ -1064,6 +1102,7 @@
     document.addEventListener('mousedown', function (e) {
       var activeEl = document.activeElement;
       if (!looksLikeDanmakuInput(activeEl)) return;
+      ensureRoomContext();
       var text = InputAdapter.getValue(activeEl).trim();
       if (!text) return;
       // 空间启发式：点击位置在输入框附近 50px 内
@@ -1096,8 +1135,9 @@
       console.log(LOG_PREFIX, 'main() 开始，readyState=' + document.readyState);
       HistoryManager.load();
       PinManager.load();
+      _loadedRoomId = getRoomId();
       installKeyHandler();
-      console.log(LOG_PREFIX, 'v0.2.0 启动完成，房间 ' + getRoomId() + '，历史 ' + HistoryManager.length + ' 条，收藏 ' + PinManager._pins.length + ' 条');
+      console.log(LOG_PREFIX, 'v0.2.1 启动完成，房间 ' + getRoomId() + '，历史 ' + HistoryManager.length + ' 条，收藏 ' + PinManager._pins.length + ' 条');
       UI.showToast('Danmaku Shell 已就绪');
     } catch (e) {
       console.error(LOG_PREFIX, '启动失败：', e);
