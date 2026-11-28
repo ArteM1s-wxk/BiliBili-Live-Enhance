@@ -1,13 +1,17 @@
 // ==UserScript==
 // @name         Bilibili Live Danmaku Shell
 // @namespace    https://github.com/ArteM1s-wxk/BiliBili-Live-Enhance
-// @version      0.3.2
+// @version      1.0.0
 // @description  为 Bilibili 直播间弹幕输入框增加类 Shell 的历史记录、搜索翻页、收藏标签、快捷补全与快捷编辑功能
 // @author       ArteM1s-wxk
+// @license      MIT
+// @homepageURL  https://github.com/ArteM1s-wxk/BiliBili-Live-Enhance
+// @supportURL   https://github.com/ArteM1s-wxk/BiliBili-Live-Enhance/issues
+// @downloadURL  https://raw.githubusercontent.com/ArteM1s-wxk/BiliBili-Live-Enhance/main/bilibili-live-danmaku-shell.user.js
+// @updateURL    https://raw.githubusercontent.com/ArteM1s-wxk/BiliBili-Live-Enhance/main/bilibili-live-danmaku-shell.user.js
 // @match        https://live.bilibili.com/*
 // @grant        GM_getValue
 // @grant        GM_setValue
-// @license      MIT
 // ==/UserScript==
 
 (function () {
@@ -136,7 +140,7 @@
   function buildExportPayload() {
     return {
       app: 'bili-live-danmaku-shell',
-      version: '0.3.2',
+      version: '1.0.0',
       exportedAt: new Date().toISOString(),
       roomId: getRoomId(),
       history: HistoryManager.toExport(),
@@ -1272,11 +1276,11 @@
     },
 
     hasOpenPanel() {
-      return !!(this._panelEl || this._pinsPanelEl || this._helpPanelEl || this._settingsPanelEl);
+      return !!(this._panelEl || this._pinsPanelEl || this._helpPanelEl || this._settingsPanelEl || this._clearPanelEl);
     },
 
     panelContains(el) {
-      var panels = [this._panelEl, this._pinsPanelEl, this._helpPanelEl, this._settingsPanelEl];
+      var panels = [this._panelEl, this._pinsPanelEl, this._helpPanelEl, this._settingsPanelEl, this._clearPanelEl];
       for (var i = 0; i < panels.length; i++) {
         if (panels[i] && panels[i].contains(el)) return true;
       }
@@ -1288,6 +1292,7 @@
       this.hidePinsPanel();
       this.hideHelpPanel();
       this.hideSettingsPanel();
+      this.hideClearConfirmPanel();
     },
 
     // clickOutside 跟着面板实例走：注册前先确认面板还在 DOM 里，
@@ -2233,7 +2238,7 @@
         ['//文本', '发送以 / 开头的原文（去掉一个 /）'],
         ['/export', '导出当前房间历史与收藏（JSON）'],
         ['/import', '从 JSON 合并历史与收藏到当前房间'],
-        ['/clear', '清空本房间历史'],
+        ['/clear', '清空本房间历史（需确认）'],
         ['/debug', '输出输入框诊断信息到控制台'],
         ['/settings', '打开设置（/set 同效）'],
         ['/help', '显示本帮助'],
@@ -2513,6 +2518,99 @@
       }
       panel.remove();
       this._settingsPanelEl = null;
+    },
+
+    // 清空历史前的二次确认：历史一旦删除无法恢复，默认选中“取消”。
+    _clearPanelEl: null,
+
+    showClearConfirmPanel(input) {
+      this.hideAllPanels();
+      var self = this;
+      var total = HistoryManager.length;
+      var shell = this._createPanelShell('清空历史', function () {
+        UI.hideClearConfirmPanel();
+      }, 'Esc 取消');
+
+      var body = shell.body;
+      var msg = document.createElement('div');
+      msg.textContent = '将删除本房间全部 ' + total + ' 条历史弹幕，此操作不可撤销。';
+      msg.style.setProperty('font-size', '13px', 'important');
+      msg.style.setProperty('color', this._theme.textSecondary, 'important');
+      msg.style.setProperty('line-height', '1.5', 'important');
+
+      var row = document.createElement('div');
+      row.style.setProperty('display', 'flex', 'important');
+      row.style.setProperty('justify-content', 'flex-end', 'important');
+      row.style.setProperty('gap', '8px', 'important');
+      row.style.setProperty('margin-top', '14px', 'important');
+
+      function makeBtn(label, danger) {
+        var btn = document.createElement('span');
+        btn.textContent = label;
+        btn.style.setProperty('padding', '5px 14px', 'important');
+        btn.style.setProperty('border-radius', '6px', 'important');
+        btn.style.setProperty('font-size', '12.5px', 'important');
+        btn.style.setProperty('cursor', 'pointer', 'important');
+        btn.style.setProperty('user-select', 'none', 'important');
+        if (danger) {
+          btn.style.setProperty('background', '#b83a3a', 'important');
+          btn.style.setProperty('color', '#fff', 'important');
+        } else {
+          btn.style.setProperty('background', 'rgba(255,255,255,0.08)', 'important');
+          btn.style.setProperty('color', this._theme.textSecondary, 'important');
+        }
+        return btn;
+      }
+
+      var cancelBtn = makeBtn.call(this, '取消', false);
+      var confirmBtn = makeBtn.call(this, '清空', true);
+      var navItems = [];
+
+      function doCancel() { self.hideClearConfirmPanel(); }
+      function doConfirm() {
+        HistoryManager.clear();
+        self.hideClearConfirmPanel();
+        UI.showToast('历史记录已清空');
+      }
+      cancelBtn.addEventListener('click', function (e) { e.stopPropagation(); doCancel(); });
+      confirmBtn.addEventListener('click', function (e) { e.stopPropagation(); doConfirm(); });
+      navItems.push({ el: cancelBtn, apply: doCancel });
+      navItems.push({ el: confirmBtn, apply: doConfirm });
+
+      row.appendChild(cancelBtn);
+      row.appendChild(confirmBtn);
+      body.appendChild(msg);
+      body.appendChild(row);
+
+      this._setNav(navItems);
+      // 破坏性操作默认选中“取消”，避免顺手 Enter 直接清空
+      if (this._nav && this._nav.items.length) {
+        this._nav.index = 0;
+        this._paintNav(this._nav);
+      }
+      document.body.appendChild(shell.panel);
+      this._clearPanelEl = shell.panel;
+      shell.panel._restoreFocus = input;
+      this._registerClickOutside(shell.panel, function () { UI.hideClearConfirmPanel(); });
+    },
+
+    hideClearConfirmPanel() {
+      var panel = this._clearPanelEl;
+      this._nav = null;
+      if (!panel) return;
+      if (panel._bdsClickOutside) {
+        document.removeEventListener('click', panel._bdsClickOutside, true);
+      }
+      panel.remove();
+      this._clearPanelEl = null;
+      var restore = panel._restoreFocus;
+      try {
+        var focused = document.activeElement;
+        // 点击面板外别处关闭时不要抢焦点，只有焦点本来就在面板/页面上才还给输入框
+        if (restore && restore.focus && (!focused || focused === document.body || panel.contains(focused))) {
+          restore.focus();
+        }
+      } catch (e) { /* ignore */ }
     },
   };
 
@@ -3278,9 +3376,12 @@
       if (trimmed === '/clear') {
         e.preventDefault();
         e.stopImmediatePropagation();
-        HistoryManager.clear();
         InputAdapter.clear(activeEl);
-        UI.showToast('历史记录已清空');
+        if (HistoryManager.length === 0) {
+          UI.showToast('暂无历史弹幕');
+        } else {
+          UI.showClearConfirmPanel(activeEl);
+        }
         return;
       }
 
@@ -3456,7 +3557,7 @@
       InlineSuggest.init();
       resolveKnownInput(true);
       watchKnownInput();
-      console.log(LOG_PREFIX, 'v0.3.2 启动完成，房间 ' + getRoomId() +
+      console.log(LOG_PREFIX, 'v1.0.0 启动完成，房间 ' + getRoomId() +
         '，历史 ' + HistoryManager.length + ' 条（面板显示最近 ' + Settings.get('historyLimit') + ' 条），收藏 ' +
         PinManager._pins.length + ' 条（' + PinManager.tagStats().length + ' 个标签），发送确认=' +
         (Settings.get('confirmSend') ? '开' : '关') + '，输入补全=' + Settings.get('inlineSuggest'));
