@@ -1,0 +1,140 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Danmaku Shell 回归测试</title>
+<div class="chat"><textarea placeholder="发送弹幕"></textarea><button>发送</button></div>
+<form><button type="button">发送验证码</button></form>
+<pre id="results"></pre>
+<script>
+const store = new Map();
+const prefix = 'bili_live_danmaku_shell_';
+function GM_getValue(key, fallback) {
+  return store.has(key) ? structuredClone(store.get(key)) : fallback;
+}
+function GM_setValue(key, value) { store.set(key, structuredClone(value)); }
+let downloads = 0;
+HTMLAnchorElement.prototype.click = function () { downloads++; };
+const RealDate = Date;
+let now = +new Date(2026, 10, 1, 12);
+window.Date = class extends RealDate {
+  constructor(...args) { super(...(args.length ? args : [now])); }
+  static now() { return now; }
+};
+const out = document.querySelector('pre');
+window.onerror = message => { out.textContent += 'ERROR ' + message; };
+</script>
+<script src="/shell.js"></script>
+<script>
+const input = document.querySelector('textarea');
+const button = document.querySelector('button');
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+function check(ok, name) {
+  if (!ok || out.textContent.includes('ERROR')) throw Error(name);
+  out.textContent += '✓ ' + name + '\n';
+}
+function key(key, options) {
+  return input.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...options }));
+}
+function submit(text, click = false) {
+  input.focus();
+  input.value = text;
+  if (!click) return key('Enter');
+  for (const type of ['pointerdown', 'mousedown', 'click']) {
+    const allowed = button.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true }));
+    if (type === 'mousedown' && allowed) button.focus();
+    if (type === 'click') return allowed;
+  }
+}
+function room(id) {
+  history.pushState(null, '', '/' + id);
+  window.dispatchEvent(new PopStateEvent('popstate'));
+}
+const read = key => store.get(prefix + key);
+async function run() {
+  const { Settings, HistoryManager, PinManager } = window.__BDS__;
+  check(Settings.get('backupDays') === 0, '默认不提醒');
+  input.focus();
+  input.value = '/pin 不应执行';
+  check(document.querySelector('form button').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    && PinManager._pins.length === 0, '其他表单发送按钮不触发命令');
+  for (const click of [false, true]) {
+    const mode = click ? '点击' : '回车';
+    for (const text of ['/setings', '/pin', '/', '/his extra', '#999']) {
+      check(!submit(text, click) && input.value === text, mode + '拦截并保留 ' + text);
+    }
+    const count = PinManager._pins.length;
+    check(!submit('/pin 收藏' + mode, click) && PinManager._pins.length === count + 1, mode + '执行收藏');
+    check(!submit('/pin 收藏' + mode, click) && PinManager._pins.length === count + 1, mode + '未标记收藏去重');
+    check(submit('#1', click) && input.value === '收藏回车', mode + '展开编号');
+    check(submit('//his', click) && input.value === '/his', mode + '转义命令');
+    check(submit('你好', click), mode + '放行普通弹幕');
+    input.value = '';
+    await wait(20);
+    check(HistoryManager.length === 1 && read('history_101')[0].text === '你好', mode + '确认保存和去重');
+  }
+  input.focus();
+  input.value = '/set';
+  check(key('Enter', { isComposing: true }) && input.value === '/set', '输入法选词');
+  input.value = '草稿';
+  check(!key('ArrowUp') && input.value === '你好' && !key('ArrowDown') && input.value === '草稿', '历史浏览和草稿恢复');
+  submit('/settings');
+  const days = document.querySelector('input[aria-label="备份提醒间隔（天）"]');
+  days.value = '7';
+  days.dispatchEvent(new Event('change'));
+  check(read('settings').backupDays === 7 && read('backupSince_101') === now, '设置面板保存提醒周期');
+  key('Escape');
+  GM_setValue(prefix + 'history_202', [{ text: '原数据', ts: now }]);
+  submit('尚未确认');
+  history.pushState(null, '', '/202');
+  input.value = '';
+  await wait(30);
+  check(read('history_202')[0].text === '原数据' && read('history_202').length === 1, '确认回调先于切房检测时不覆盖新房间');
+  room(202);
+  submit('切房前的消息');
+  room(101);
+  input.value = '';
+  await wait(400);
+  check(HistoryManager.length === 1 && read('history_101')[0].text === '你好', '主动切房取消待确认消息');
+  const day = 86400000;
+  now += 6 * day;
+  room(202);
+  check(!read('remindedDay'), '未满周期不提醒');
+  now += day;
+  history.pushState(null, '', '/101');
+  document.body.append(document.createElement('hr'));
+  await wait(10);
+  check(document.body.innerText.includes('未备份') && read('remindedDay') === new Date().toDateString(), '站内切房到期提醒');
+  check(!submit('/export', true) && downloads === 1 && read('lastExport_101') === now, '点击导出并更新本房间时间');
+  room(202);
+  check(!document.body.innerText.includes('未备份') && !read('lastExport_202'), '跨房间同日只提醒一次');
+  now += day;
+  room(303);
+  room(101);
+  check(read('remindedDay') !== new Date().toDateString(), '空房间和刚导出的房间不提醒');
+  room(202);
+  check(read('remindedDay') === new Date().toDateString(), '次日另一个到期房间重新提醒');
+  Settings.set('backupDays', 0);
+  now += 8 * day;
+  room(101);
+  check(read('remindedDay') !== new Date().toDateString(), '关闭提醒生效');
+  const previous = read('lastExport_101');
+  const original = HTMLAnchorElement.prototype.click;
+  HTMLAnchorElement.prototype.click = () => { throw Error('模拟下载异常'); };
+  check(!submit('/export') && read('lastExport_101') === previous, '导出异常不重置提醒时间');
+  HTMLAnchorElement.prototype.click = original;
+  Settings.set('backupDays', 7);
+  Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+  room(202);
+  check(read('remindedDay') !== new Date().toDateString(), '后台进入不消耗提醒次数');
+  delete document.hidden;
+  document.dispatchEvent(new Event('visibilitychange'));
+  check(read('remindedDay') === new Date().toDateString(), '切回前台显示提醒');
+  room(101);
+  check(!document.body.innerText.includes('未备份'), '离开房间移除旧提醒');
+  submit('/settings');
+  const exportButton = [...document.querySelectorAll('div')].find(el => el.textContent === '导出 JSON');
+  exportButton.click();
+  check(downloads === 2 && read('lastExport_101') === now, '设置面板导出重置时间');
+  out.textContent += 'PASS';
+}
+window.addEventListener('load', () => run().catch(err => { out.textContent += err.stack; }));
+</script>

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili Live Danmaku Shell
 // @namespace    https://github.com/ArteM1s-wxk/BiliBili-Live-Enhance
-// @version      1.0.2
+// @version      1.0.3
 // @description  为 Bilibili 直播间弹幕输入框增加类 Shell 的历史记录、搜索翻页、收藏标签、快捷补全与快捷编辑功能
 // @author       ArteM1s-wxk
 // @license      MIT
@@ -56,17 +56,25 @@
     return '_global';
   }
 
-  function storageKey(base) {
-    return CONFIG.STORAGE_PREFIX + '_' + base + '_' + getRoomId();
+  function storageKey(base, room = _loadedRoomId || getRoomId()) {
+    return CONFIG.STORAGE_PREFIX + '_' + base + '_' + room;
   }
 
-  // SPA 站内切换直播间不会刷新页面：storageKey 已经指向新房间，
-  // 但 Manager 内存里还是上一个房间的数据。所以每次交互前校验一次。
+  // 存储键跟随已加载的数据，避免 SPA 切房时旧内存写入新房间。
   var _loadedRoomId = null;
+  var _loadedPath = null;
 
   function ensureRoomContext() {
+    _loadedPath = window.location.pathname;
     var current = getRoomId();
     if (current === _loadedRoomId) return;
+    SendTracker.cancel();
+    if (UI._toastEl && UI._toastEl === reminderToast) {
+      reminderToast.remove();
+      UI._toastEl = null;
+      clearTimeout(UI._toastTimer);
+    }
+    reminderToast = null;
     _loadedRoomId = current;
     HistoryManager.load();
     PinManager.load();
@@ -74,6 +82,7 @@
     InlineSuggest.hide();
     // 换房间后弹幕框很可能是新节点，缓存作废
     resolveKnownInput(true);
+    checkBackupReminder();
   }
 
   // ── Time & Data helpers ───────────────────────────────────────
@@ -140,7 +149,7 @@
   function buildExportPayload() {
     return {
       app: 'bili-live-danmaku-shell',
-      version: '1.0.2',
+      version: '1.0.3',
       exportedAt: new Date().toISOString(),
       roomId: getRoomId(),
       history: HistoryManager.toExport(),
@@ -218,11 +227,17 @@
   }
 
   function exportCurrentRoom(onDone) {
+    ensureRoomContext();
     var msg;
     try {
       var payload = buildExportPayload();
       startDownload('bili-danmaku-' + payload.roomId + '-' + formatStamp(new Date()) + '.json', payload);
-      msg = '已导出 ' + payload.history.length + ' 条历史、' + payload.pins.length + ' 条收藏';
+      try {
+        GM_setValue(storageKey('lastExport', payload.roomId), Date.now());
+      } catch (err) {
+        console.warn(LOG_PREFIX, '无法记录备份时间', err);
+      }
+      msg = '已发起导出：' + payload.history.length + ' 条历史、' + payload.pins.length + ' 条收藏';
       UI.showToast(msg);
       if (onDone) onDone({ ok: true, message: msg });
       return true;
@@ -236,11 +251,16 @@
   }
 
   function importCurrentRoom(onDone) {
+    var room = _loadedRoomId;
     function fail(msg) {
       UI.showToast(msg);
       if (onDone) onDone({ ok: false, message: msg });
     }
     readJSONFile(function (text) {
+      if (room !== getRoomId() || room !== _loadedRoomId) {
+        fail('房间已切换，请重新导入');
+        return;
+      }
       var data;
       try {
         data = JSON.parse(text);
@@ -317,6 +337,16 @@
       label: '候选浮层方向键优先级',
       desc: '历史优先：↑↓ 翻历史，Alt+↑↓ 选候选；候选优先：↑↓ 选候选，Alt+↑↓ 翻历史',
     },
+    {
+      key: 'backupDays',
+      type: 'number',
+      default: 0,
+      min: 0,
+      max: 365,
+      step: 1,
+      label: '备份提醒间隔（天）',
+      desc: '0 关闭，1–365 天。按房间计算，进入时提醒，每天最多一次。用 /export 手动备份。',
+    },
   ];
 
   function findEnumOption(def, value) {
@@ -343,7 +373,7 @@
   }
 
   const Settings = {
-    _data: { confirmSend: true, historyLimit: 100, inlineSuggest: 'history', arrowPriority: 'history' },
+    _data: { confirmSend: true, historyLimit: 100, inlineSuggest: 'history', arrowPriority: 'history', backupDays: 0 },
 
     load() {
       try {
@@ -383,6 +413,7 @@
       }
       try {
         GM_setValue(SETTINGS_KEY, this._data);
+        if (key === 'backupDays' && this._data.backupDays) backupBaseline();
       } catch (e) {
         console.warn(LOG_PREFIX, '保存设置失败：', e);
       }
@@ -408,6 +439,40 @@
       return this._data[key];
     },
   };
+
+  // 老版本没有导出时间。首次启用或首次进入房间时建立起点，调整天数不重置。
+  function backupBaseline() {
+    var last = GM_getValue(storageKey('lastExport'), 0);
+    if (last > 0) return last;
+    var key = storageKey('backupSince');
+    var since = GM_getValue(key, 0);
+    if (since > 0) return since;
+    var now = Date.now();
+    GM_setValue(key, now);
+    return now;
+  }
+
+  var reminderDeferred = false;
+  var reminderToast = null;
+  function checkBackupReminder() {
+    var days = Settings.get('backupDays');
+    reminderDeferred = document.hidden;
+    if (!days || _loadedRoomId === '_global' || reminderDeferred) return;
+    try {
+      var since = backupBaseline();
+      if (!HistoryManager.length && !PinManager._pins.length) return;
+      var now = new Date();
+      if (now.getTime() - since < days * 86400000) return;
+      var key = CONFIG.STORAGE_PREFIX + '_remindedDay';
+      var today = now.toDateString();
+      if (GM_getValue(key, '') === today) return;
+      UI.showToast('本房间已满 ' + days + ' 天未备份，输入 /export 导出历史和收藏', 7000);
+      reminderToast = UI._toastEl;
+      GM_setValue(key, today);
+    } catch (err) {
+      console.warn(LOG_PREFIX, '检查备份提醒失败', err);
+    }
+  }
 
   // ── InputAdapter ──────────────────────────────────────────────
 
@@ -722,7 +787,7 @@
         return;
       }
       var self = this;
-      this._pending = { text: t, input: input };
+      this._pending = { text: t, input: input, room: _loadedRoomId };
       for (var i = 0; i < CONFIG.SEND_CONFIRM_DELAYS.length; i++) {
         (function (delay, isLast) {
           self._timers.push(setTimeout(function () {
@@ -740,7 +805,7 @@
     _check(isLast) {
       var p = this._pending;
       if (!p) return;
-      if (!isConnected(p.input)) {
+      if (p.room !== getRoomId() || p.room !== _loadedRoomId || !isConnected(p.input)) {
         this._pending = null;
         this._clearTimers();
         return;
@@ -1083,7 +1148,7 @@
     _toastTimer: null,
     _toastEl: null,
 
-    showToast(message) {
+    showToast(message, duration = CONFIG.TOAST_DURATION) {
       if (this._toastTimer) {
         clearTimeout(this._toastTimer);
       }
@@ -1127,7 +1192,7 @@
           if (el.parentNode) el.remove();
           if (self._toastEl === el) self._toastEl = null;
         }, 250);
-      }, CONFIG.TOAST_DURATION);
+      }, duration);
     },
 
     // 创建面板外壳（公用）
@@ -2364,8 +2429,16 @@
             }
 
             var minusBtn = makeStepBtn('−');
-            var valueEl = document.createElement('span');
-            valueEl.textContent = Settings.get(def.key);
+            var valueEl = document.createElement('input');
+            valueEl.type = 'number';
+            valueEl.min = def.min;
+            valueEl.max = def.max;
+            valueEl.value = Settings.get(def.key);
+            valueEl.setAttribute('data-bds-inline-input', '1');
+            valueEl.setAttribute('aria-label', def.label);
+            valueEl.style.setProperty('width', '62px', 'important');
+            valueEl.style.setProperty('background', 'transparent', 'important');
+            valueEl.style.setProperty('border', '1px solid #555', 'important');
             valueEl.style.setProperty('min-width', '34px', 'important');
             valueEl.style.setProperty('text-align', 'center', 'important');
             valueEl.style.setProperty('font-size', '13px', 'important');
@@ -2375,10 +2448,26 @@
 
             var adjust = function (delta) {
               Settings.set(def.key, Settings.get(def.key) + delta);
-              UI.showSettingsPanel(input);
-              UI.showToast('历史面板显示：' + Settings.get(def.key) + ' 条');
+              var n = Settings.get(def.key);
+              valueEl.value = n;
+              UI.showToast(def.key === 'backupDays'
+                ? (n ? '备份提醒间隔：' + n + ' 天' : '已关闭备份提醒')
+                : '历史面板显示：' + n + ' 条');
             };
 
+            valueEl.addEventListener('click', function (e) { e.stopPropagation(); });
+            valueEl.addEventListener('change', function () {
+              if (valueEl.value !== '') Settings.set(def.key, valueEl.value);
+              valueEl.value = Settings.get(def.key);
+            });
+            valueEl.addEventListener('keydown', function (e) {
+              e.stopPropagation();
+              if (e.key === 'Escape') valueEl.value = Settings.get(def.key);
+              if (e.key === 'Enter' || e.key === 'Escape') {
+                e.preventDefault();
+                valueEl.blur();
+              }
+            });
             minusBtn.addEventListener('click', function (e) {
               e.stopPropagation();
               adjust(-def.step);
@@ -2648,6 +2737,7 @@
       var self = this;
       document.addEventListener('input', function (e) {
         var target = e.target;
+        ensureRoomContext();
         if (!target || !isDanmakuInput(target)) return;
         if (self._composing) return;
         if (InputAdapter.isSetting()) { self.hide(); return; }
@@ -3248,6 +3338,7 @@
     if (typeof MutationObserver === 'undefined' || !document.body) return;
     var timer = null;
     var observer = new MutationObserver(function () {
+      if (window.location.pathname !== _loadedPath) ensureRoomContext();
       // 只在缓存的输入框被移出文档时才重新解析，避免高频重排时反复全量扫描
       if (!_knownInput || isConnected(_knownInput)) return;
       if (timer) clearTimeout(timer);
@@ -3368,167 +3459,170 @@
       return;
     }
 
-    // Enter
-    if (e.key === 'Enter') {
-      var trimmed = text.trim();
+    if (e.key === 'Enter') handleSubmit(e, activeEl, text);
+  }
 
-      // 任何一次真正的 Enter 都先收起浮层与面板，避免面板开着却把消息发出去
-      InlineSuggest.hide();
-      UI.hideAllPanels();
+  function handleSubmit(e, activeEl, text) {
+    var trimmed = text.trim();
 
-      if (trimmed && (trimmed.charAt(0) === '/' || trimmed.charAt(0) === '!' || trimmed.charAt(0) === '！')) {
-        console.log(LOG_PREFIX, 'Enter命令: trimmed="' + trimmed + '" len=' + trimmed.length);
+    // 回车和点击发送共用命令解析，普通弹幕交给站点发送。
+    InlineSuggest.hide();
+    UI.hideAllPanels();
+
+    // //文本 — 发送以 / 开头的原文（去掉一个 /），避免命令被误触发
+    if (trimmed.length >= 2 && trimmed.charAt(0) === '/' && trimmed.charAt(1) === '/') {
+      var literal = trimmed.slice(1);
+      if (!literal) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        InputAdapter.clear(activeEl);
+        return;
       }
+      InputAdapter.setValue(activeEl, literal);
+      InputAdapter.moveCursorToEnd(activeEl);
+      SendTracker.arm(literal, activeEl);
+      // 不 preventDefault — 让 Bilibili 正常发送
+      return;
+    }
 
-      // //文本 — 发送以 / 开头的原文（去掉一个 /），避免命令被误触发
-      if (trimmed.length >= 2 && trimmed.charAt(0) === '/' && trimmed.charAt(1) === '/') {
-        var literal = trimmed.slice(1);
-        if (!literal) {
-          e.preventDefault();
-          e.stopImmediatePropagation();
-          InputAdapter.clear(activeEl);
-          return;
-        }
-        InputAdapter.setValue(activeEl, literal);
+    // /help 或 /?
+    if (trimmed === '/help' || trimmed === '/?') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      InputAdapter.clear(activeEl);
+      UI.showHelpPanel();
+      return;
+    }
+
+    // /settings 或 /set
+    if (trimmed === '/settings' || trimmed === '/set') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      InputAdapter.clear(activeEl);
+      UI.showSettingsPanel(activeEl);
+      return;
+    }
+
+    // /export — 导出当前房间的历史与收藏为 JSON
+    if (trimmed === '/export') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      InputAdapter.clear(activeEl);
+      exportCurrentRoom();
+      return;
+    }
+
+    // /import — 从 JSON 合并到当前房间
+    if (trimmed === '/import') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      InputAdapter.clear(activeEl);
+      importCurrentRoom();
+      return;
+    }
+
+    // /clear
+    if (trimmed === '/clear') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      InputAdapter.clear(activeEl);
+      if (HistoryManager.length === 0) {
+        UI.showToast('暂无历史弹幕');
+      } else {
+        UI.showClearConfirmPanel(activeEl);
+      }
+      return;
+    }
+
+    // /pin xxx — 快速收藏
+    var pinMatch = trimmed.match(/^\/pin\s+([\s\S]+)$/);
+    if (pinMatch) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      var pinContent = pinMatch[1].trim();
+      if (pinContent) {
+        var pinRes = PinManager.add(pinContent);
+        InputAdapter.clear(activeEl);
+        UI.showToast(pinRes.ok ? '已收藏：' + pinContent : pinRes.reason);
+      }
+      return;
+    }
+
+    // /pins — 查看收藏列表
+    if (trimmed === '/pins') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      InputAdapter.clear(activeEl);
+      UI.hidePinsPanel();
+      UI.showPinsPanel(activeEl);
+      return;
+    }
+
+    // /his 或 /history
+    if (trimmed === '/his' || trimmed === '/history') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      InputAdapter.clear(activeEl);
+      UI.hideHistoryPanel();
+      var allHistory = HistoryManager.getAll();
+      UI.showHistoryPanel(allHistory, activeEl, '历史弹幕');
+      if (allHistory.length === 0) UI.showToast('暂无历史弹幕');
+      return;
+    }
+
+    // /debug
+    if (trimmed === '/debug') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      resolveKnownInput(true);
+      var scored = dumpInputCandidates();
+      InputAdapter.clear(activeEl);
+      UI.showToast('已找到 ' + scored.length + ' 个输入候选，详情查看控制台 (F12)');
+      return;
+    }
+
+    // !关键词搜索（兼容半角 ! 和全角 ！）
+    if (trimmed.length > 1 && (trimmed.charAt(0) === '!' || trimmed.charAt(0) === '！')) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      InputAdapter.clear(activeEl);
+      var keyword = trimmed.slice(1).trim();
+      if (!keyword) return;
+      var allHistory = HistoryManager.getAll();
+      var matches = HistoryManager.searchAll(keyword);
+      UI.hideHistoryPanel();
+      if (matches.length === 0) UI.showToast('未找到匹配历史：' + keyword);
+      UI.showHistoryPanel(allHistory, activeEl, '搜索 "' + keyword + '"', keyword);
+      return;
+    }
+
+    // #N 快速发送收藏
+    var hashMatch = trimmed.match(/^#(\d+)$/);
+    if (hashMatch) {
+      var n = parseInt(hashMatch[1], 10);
+      if (n >= 1 && n <= PinManager._pins.length) {
+        var pinContent = PinManager._pins[n - 1].text;
+        InputAdapter.setValue(activeEl, pinContent);
         InputAdapter.moveCursorToEnd(activeEl);
-        SendTracker.arm(literal, activeEl);
+        SendTracker.arm(pinContent, activeEl);
         // 不 preventDefault — 让 Bilibili 正常发送
         return;
-      }
-
-      // /help 或 /?
-      if (trimmed === '/help' || trimmed === '/?') {
+      } else {
         e.preventDefault();
         e.stopImmediatePropagation();
-        InputAdapter.clear(activeEl);
-        UI.showHelpPanel();
+        UI.showToast('收藏编号无效：#' + n + '（共 ' + PinManager._pins.length + ' 条）');
         return;
       }
-
-      // /settings 或 /set
-      if (trimmed === '/settings' || trimmed === '/set') {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        InputAdapter.clear(activeEl);
-        UI.showSettingsPanel(activeEl);
-        return;
-      }
-
-      // /export — 导出当前房间的历史与收藏为 JSON
-      if (trimmed === '/export') {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        InputAdapter.clear(activeEl);
-        exportCurrentRoom();
-        return;
-      }
-
-      // /import — 从 JSON 合并到当前房间
-      if (trimmed === '/import') {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        InputAdapter.clear(activeEl);
-        importCurrentRoom();
-        return;
-      }
-
-      // /clear
-      if (trimmed === '/clear') {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        InputAdapter.clear(activeEl);
-        if (HistoryManager.length === 0) {
-          UI.showToast('暂无历史弹幕');
-        } else {
-          UI.showClearConfirmPanel(activeEl);
-        }
-        return;
-      }
-
-      // /pin xxx — 快速收藏
-      var pinMatch = trimmed.match(/^\/pin\s+(.+)/);
-      if (pinMatch) {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        var pinContent = pinMatch[1].trim();
-        if (pinContent) {
-          var pinRes = PinManager.add(pinContent);
-          InputAdapter.clear(activeEl);
-          UI.showToast(pinRes.ok ? '已收藏：' + pinContent : pinRes.reason);
-        }
-        return;
-      }
-
-      // /pins — 查看收藏列表
-      if (trimmed === '/pins') {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        InputAdapter.clear(activeEl);
-        UI.hidePinsPanel();
-        UI.showPinsPanel(activeEl);
-        return;
-      }
-
-      // /his 或 /history
-      if (trimmed === '/his' || trimmed === '/history') {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        InputAdapter.clear(activeEl);
-        UI.hideHistoryPanel();
-        var allHistory = HistoryManager.getAll();
-        UI.showHistoryPanel(allHistory, activeEl, '历史弹幕');
-        if (allHistory.length === 0) UI.showToast('暂无历史弹幕');
-        return;
-      }
-
-      // /debug
-      if (trimmed === '/debug') {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        resolveKnownInput(true);
-        var scored = dumpInputCandidates();
-        InputAdapter.clear(activeEl);
-        UI.showToast('已找到 ' + scored.length + ' 个输入候选，详情查看控制台 (F12)');
-        return;
-      }
-
-      // !关键词搜索（兼容半角 ! 和全角 ！）
-      if (trimmed.length > 1 && (trimmed.charAt(0) === '!' || trimmed.charAt(0) === '！')) {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        InputAdapter.clear(activeEl);
-        var keyword = trimmed.slice(1).trim();
-        if (!keyword) return;
-        var allHistory = HistoryManager.getAll();
-        var matches = HistoryManager.searchAll(keyword);
-        UI.hideHistoryPanel();
-        if (matches.length === 0) UI.showToast('未找到匹配历史：' + keyword);
-        UI.showHistoryPanel(allHistory, activeEl, '搜索 "' + keyword + '"', keyword);
-        return;
-      }
-
-      // #N 快速发送收藏
-      var hashMatch = trimmed.match(/^#(\d+)$/);
-      if (hashMatch) {
-        var n = parseInt(hashMatch[1], 10);
-        if (n >= 1 && n <= PinManager._pins.length) {
-          var pinContent = PinManager._pins[n - 1].text;
-          InputAdapter.setValue(activeEl, pinContent);
-          InputAdapter.moveCursorToEnd(activeEl);
-          SendTracker.arm(pinContent, activeEl);
-          // 不 preventDefault — 让 Bilibili 正常发送
-          return;
-        } else {
-          e.preventDefault();
-          e.stopImmediatePropagation();
-          UI.showToast('收藏编号无效：#' + n + '（共 ' + PinManager._pins.length + ' 条）');
-          return;
-        }
-      }
-
-      // 普通弹幕
-      SendTracker.arm(trimmed, activeEl);
     }
+
+    if (trimmed.startsWith('/')) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      UI.showToast(trimmed === '/pin' ? '请输入 /pin 收藏内容' : '未知命令，输入 /help 查看帮助。发送原文请以 // 开头', 4000);
+      return;
+    }
+
+    SendTracker.arm(trimmed, activeEl);
   }
 
   /**
@@ -3574,18 +3668,35 @@
     document.addEventListener('keydown', onDocumentKeydown, true);
     console.log(LOG_PREFIX, '文档级键盘监听已安装（capturing 阶段）');
 
-    // 鼠标点击"发送"按钮也记入历史
-    document.addEventListener('mousedown', function (e) {
-      var activeEl = getDeepActiveElement();
-      if (!isDanmakuInput(activeEl)) return;
+    // 按下时保护命令，等真正点击才执行，避免拖离按钮时误操作。
+    function onSendButton(e) {
+      if (e.button !== 0 || !isSendButtonClick(e, _knownInput)) return;
       ensureRoomContext();
-      var text = InputAdapter.getValue(activeEl).trim();
-      if (!text) return;
-      if (isSendButtonClick(e, activeEl)) {
-        InlineSuggest.hide();
-        SendTracker.arm(text, activeEl);
+      var active = getDeepActiveElement();
+      var focused = active && active !== e.target && !active.contains(e.target) && isDanmakuInput(active);
+      var input = focused ? active : resolveKnownInput(false);
+      if (!input || !isSendButtonClick(e, input)) return;
+      // 按钮获得焦点后，仅处理弹幕编辑区内的发送按钮，避免误接管其他表单。
+      if (!focused || e.target.closest('form')) {
+        if (input.closest('form') !== e.target.closest('form')) return;
+        var area = input.parentElement;
+        for (var i = 0; area && area !== document.body && i < 6; i++, area = area.parentElement) {
+          if (area.contains(e.target)) break;
+        }
+        if (!area || area === document.body || i === 6) return;
       }
-    }, true);
+      var text = InputAdapter.getValue(input).trim();
+      if (!text) return;
+      if (e.type === 'click') {
+        handleSubmit(e, input, text);
+      } else if (/^(\/|[!！].|#\d+$)/.test(text)) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
+    }
+    document.addEventListener('pointerdown', onSendButton, true);
+    document.addEventListener('mousedown', onSendButton, true);
+    document.addEventListener('click', onSendButton, true);
     console.log(LOG_PREFIX, '文档级鼠标监听已安装（capturing 阶段）');
   }
 
@@ -3613,15 +3724,24 @@
       HistoryManager.load();
       PinManager.load();
       _loadedRoomId = getRoomId();
+      _loadedPath = window.location.pathname;
       installKeyHandler();
       InlineSuggest.init();
       resolveKnownInput(true);
       watchKnownInput();
-      console.log(LOG_PREFIX, 'v1.0.2 启动完成，房间 ' + getRoomId() +
+      console.log(LOG_PREFIX, 'v1.0.3 启动完成，房间 ' + getRoomId() +
         '，历史 ' + HistoryManager.length + ' 条（面板显示最近 ' + Settings.get('historyLimit') + ' 条），收藏 ' +
         PinManager._pins.length + ' 条（' + PinManager.tagStats().length + ' 个标签），发送确认=' +
         (Settings.get('confirmSend') ? '开' : '关') + '，输入补全=' + Settings.get('inlineSuggest'));
       UI.showToast('Danmaku Shell 已就绪');
+      checkBackupReminder();
+      window.addEventListener('popstate', ensureRoomContext);
+      document.addEventListener('visibilitychange', function () {
+        if (!document.hidden) {
+          ensureRoomContext();
+          if (reminderDeferred) checkBackupReminder();
+        }
+      });
     } catch (e) {
       console.error(LOG_PREFIX, '启动失败：', e);
       UI.showToast('Danmaku Shell 启动失败，查看控制台 (F12)');
