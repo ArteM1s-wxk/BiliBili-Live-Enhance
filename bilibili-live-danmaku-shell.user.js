@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili Live Danmaku Shell
 // @namespace    https://github.com/ArteM1s-wxk/BiliBili-Live-Enhance
-// @version      1.0.4
+// @version      1.0.5
 // @description  为 Bilibili 直播间弹幕输入框增加类 Shell 的历史记录、搜索翻页、收藏标签、快捷补全与发送反馈
 // @author       ArteM1s-wxk
 // @license      MIT
@@ -151,7 +151,7 @@
   function buildExportPayload() {
     return {
       app: 'bili-live-danmaku-shell',
-      version: '1.0.4',
+      version: '1.0.5',
       exportedAt: new Date().toISOString(),
       roomId: getRoomId(),
       history: HistoryManager.toExport(),
@@ -925,7 +925,7 @@
       const button = { cursor: 'pointer', padding: '5px 10px', border: '0', 'border-radius': '6px',
         background: '#36424f', color: '#fff', 'margin-right': '8px', 'font-size': '13px' };
       const fadeMs = 1200;
-      let timer, hovered = false, focused = false;
+      let timer;
       const close = () => {
         clearTimeout(timer);
         this.dismissals.delete(card);
@@ -936,22 +936,27 @@
         }
       };
       this.dismissals.set(card, close);
+      // 即使页面吞掉 mouseleave / focusout，也不能让卡片永久停在暂停状态。
+      const interacting = () => card.matches(':hover') || !!card.querySelector(':focus-visible');
+      const fade = () => {
+        if (interacting()) {
+          timer = setTimeout(fade, 250);
+          return;
+        }
+        card.style.setProperty('transition', 'opacity ' + fadeMs + 'ms ease-out', 'important');
+        card.style.setProperty('opacity', '0', 'important');
+        timer = setTimeout(() => interacting() ? restart() : close(), fadeMs);
+      };
       const restart = () => {
         clearTimeout(timer);
         if (!this.dismissals.has(card)) return;
         card.style.setProperty('transition', 'none', 'important');
         card.style.setProperty('opacity', '1', 'important');
-        if (hovered || focused) return;
-        timer = setTimeout(() => {
-          card.style.setProperty('transition', 'opacity ' + fadeMs + 'ms ease-out', 'important');
-          card.style.setProperty('opacity', '0', 'important');
-          timer = setTimeout(close, fadeMs);
-        }, 4000);
+        timer = setTimeout(fade, 3000);
       };
-      card.addEventListener('mouseenter', () => { hovered = true; restart(); });
-      card.addEventListener('mouseleave', () => { hovered = false; restart(); });
-      card.addEventListener('focusin', () => { focused = true; restart(); });
-      card.addEventListener('focusout', e => { focused = card.contains(e.relatedTarget); restart(); });
+      for (const type of ['mouseenter', 'mouseleave', 'focusin', 'focusout']) {
+        card.addEventListener(type, restart);
+      }
       add(card, 'button', '恢复到输入框', button).onclick = () => {
         if (p.room !== getRoomId() || p.room !== _loadedRoomId) return close();
         const input = resolveKnownInput(false);
@@ -965,7 +970,6 @@
       add(card, 'button', '关闭', button).onclick = close;
       if (list.children.length > 5) this.dismissals.get(list.firstElementChild)();
       list.scrollTop = list.scrollHeight;
-      hovered = card.matches(':hover');
       restart();
     },
   };
@@ -3930,7 +3934,7 @@
       InlineSuggest.init();
       resolveKnownInput(true);
       watchKnownInput();
-      console.log(LOG_PREFIX, 'v1.0.4 启动完成，房间 ' + getRoomId() +
+      console.log(LOG_PREFIX, 'v1.0.5 启动完成，房间 ' + getRoomId() +
         '，历史 ' + HistoryManager.length + ' 条（面板显示最近 ' + Settings.get('historyLimit') + ' 条），收藏 ' +
         PinManager._pins.length + ' 条（' + PinManager.tagStats().length + ' 个标签），发送确认=' +
         Settings.get('sendMode') + '，输入补全=' + Settings.get('inlineSuggest'));

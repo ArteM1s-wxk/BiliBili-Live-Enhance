@@ -263,12 +263,16 @@ async function run() {
   submit('没有请求');
   input.value = '';
   const timeout = sendXHR('超时');
+  sendXHR('漏掉离开事件').reply({ code: 0, message: 'k' });
+  const stuck = latest();
+  stuck.dispatchEvent(new MouseEvent('mouseenter'));
   await wait(8100);
+  check(!stuck.isConnected, '漏掉 mouseleave 后仍能自行消失');
   timeout.reply(normal);
   check(!saved('超时') && latest().innerText.includes('超时'), '超时和迟到回调不误记');
   check(!saved('没有请求') && document.body.innerText.includes('未检测到对应的发送请求'), '无请求时不回退到清空检测');
   const notice = latest();
-  await wait(4050);
+  await wait(3050);
   check(notice.isConnected && notice.style.opacity === '0', '空闲提示开始淡出');
   notice.dispatchEvent(new MouseEvent('mouseenter'));
   await wait(1500);
@@ -279,11 +283,33 @@ async function run() {
   await wait(5300);
   check(notice.isConnected && notice.style.opacity === '1', '移开鼠标后键盘焦点仍能保留提示');
   input.focus();
-  await wait(3800);
+  await wait(2800);
   check(notice.isConnected && notice.style.opacity === '1', '离开提示后重新计时');
   await wait(1600);
   check(!notice.isConnected && !latest(), '淡出结束移除提示');
   out.textContent += 'PASS';
 }
-window.addEventListener('load', () => run().catch(err => { out.textContent += err.stack; }));
+async function measureFade() {
+  submit('动画测试');
+  input.value = '';
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', api);
+  xhr.send(new URLSearchParams({ msg: '动画测试' }));
+  xhr.reply({ code: 0, message: 'f' });
+  const card = document.querySelector('[data-bds-send]');
+  check(getComputedStyle(card).opacity === '1', '提示初始可见');
+  await wait(3600);
+  const opacity = Number(getComputedStyle(card).opacity);
+  check(opacity > 0 && opacity < 1, '淡出中途实际透明度 ' + opacity);
+  await wait(1000);
+  check(!card.isConnected, '渐隐后移除节点');
+  out.textContent += 'PASS';
+}
+if (location.search === '?fade') {
+  const hold = document.createElement('img');
+  hold.hidden = true;
+  hold.src = '/wait-for-animation';
+  document.body.append(hold);
+  document.addEventListener('DOMContentLoaded', () => measureFade().catch(err => { out.textContent += err.stack; }));
+} else window.addEventListener('load', () => run().catch(err => { out.textContent += err.stack; }));
 </script>
