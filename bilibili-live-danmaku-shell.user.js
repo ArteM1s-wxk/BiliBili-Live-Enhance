@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili Live Danmaku Shell
 // @namespace    https://github.com/ArteM1s-wxk/BiliBili-Live-Enhance
-// @version      1.0.5
+// @version      1.0.6
 // @description  为 Bilibili 直播间弹幕输入框增加类 Shell 的历史记录、搜索翻页、收藏标签、快捷补全与发送反馈
 // @author       ArteM1s-wxk
 // @license      MIT
@@ -151,7 +151,7 @@
   function buildExportPayload() {
     return {
       app: 'bili-live-danmaku-shell',
-      version: '1.0.5',
+      version: '1.0.6',
       exportedAt: new Date().toISOString(),
       roomId: getRoomId(),
       history: HistoryManager.toExport(),
@@ -820,10 +820,16 @@
       return { state: 'failed', reason: (detail || '服务器拒绝发送').slice(0, 120) + '（' + data.code + '）' };
     }
     const flag = messages.find(v => /^[fk]$/i.test(v));
-    if (flag) return { state: 'failed', reason: flag.toLowerCase() === 'f' ? '疑似全站屏蔽' : '疑似直播间屏蔽' };
+    if (flag) return { state: 'failed', blocked: true, reason: flag.toLowerCase() === 'f' ? '疑似全站屏蔽' : '疑似直播间屏蔽' };
     if (!messages.length || messages.length !== fields.length) return unconfirmed('响应格式异常');
     if (detail) return unconfirmed('服务器提示：' + detail.slice(0, 120));
     return { state: 'ok' };
+  }
+
+  // 按提交时的房间和去除首尾空白后的原文匹配，仅影响本地提示和历史。
+  function mutedBlocks(room) {
+    const values = GM_getValue(storageKey('mutedBlocks', room), []);
+    return new Set(Array.isArray(values) ? values : []);
   }
 
   const SendTracker = {
@@ -888,10 +894,15 @@
     finish(p, result) {
       if (!this.pending.has(p)) return;
       this.drop(p);
-      if (!p.skipHistory && (result.state === 'ok' || (result.state === 'failed' && Settings.get('saveFailed')))) {
+      let muted = false;
+      if (result.blocked) {
+        try { muted = mutedBlocks(p.room).has(p.text); }
+        catch (err) { console.warn(LOG_PREFIX, '读取屏蔽提示设置失败', err); }
+      }
+      if (!p.skipHistory && (muted || result.state === 'ok' || (result.state === 'failed' && Settings.get('saveFailed')))) {
         HistoryManager.save(p.text, p.room, p.ts);
       }
-      if (p.room !== getRoomId() || p.room !== _loadedRoomId) return;
+      if (muted || p.room !== getRoomId() || p.room !== _loadedRoomId) return;
       if (result.state === 'ok') {
         if (Settings.get('showSuccess')) UI.showToast('弹幕发送接口返回正常');
       } else if (Settings.get('showFailure')) this.showNotice(p, result);
@@ -967,6 +978,23 @@
         InputAdapter.moveCursorToEnd(input);
         close();
       };
+      if (result.blocked) {
+        const mute = add(card, 'button', '不再提示', button);
+        mute.title = '本房间相同弹幕不再提示疑似屏蔽，仍记入历史。可在 /settings 恢复提示。';
+        mute.onclick = () => {
+          if (p.room !== getRoomId() || p.room !== _loadedRoomId) return close();
+          try {
+            const texts = mutedBlocks(p.room);
+            texts.add(p.text);
+            GM_setValue(storageKey('mutedBlocks', p.room), [...texts]);
+          } catch (err) {
+            return UI.showToast('保存失败，请重试');
+          }
+          HistoryManager.save(p.text, p.room, p.ts);
+          close();
+          UI.showToast('本房间不再提示这条弹幕的屏蔽结果，可在 /settings 恢复');
+        };
+      }
       add(card, 'button', '关闭', button).onclick = close;
       if (list.children.length > 5) this.dismissals.get(list.firstElementChild)();
       list.scrollTop = list.scrollHeight;
@@ -2809,6 +2837,16 @@
       makeDataButton('导入 JSON', function () {
         importCurrentRoom(showDataStatus);
       });
+      const room = _loadedRoomId;
+      makeDataButton('恢复屏蔽提示', function () {
+        if (room !== getRoomId() || room !== _loadedRoomId) return;
+        try {
+          GM_setValue(storageKey('mutedBlocks', room), []);
+          showDataStatus({ ok: true, message: '已恢复本房间所有“不再提示”的弹幕。' });
+        } catch (err) {
+          showDataStatus({ ok: false, message: '恢复失败，请重试' });
+        }
+      }).title = '清除本房间所有弹幕的“不再提示”设置';
 
       this._setNav(navItems);
       document.body.appendChild(shell.panel);
@@ -3934,7 +3972,7 @@
       InlineSuggest.init();
       resolveKnownInput(true);
       watchKnownInput();
-      console.log(LOG_PREFIX, 'v1.0.5 启动完成，房间 ' + getRoomId() +
+      console.log(LOG_PREFIX, 'v1.0.6 启动完成，房间 ' + getRoomId() +
         '，历史 ' + HistoryManager.length + ' 条（面板显示最近 ' + Settings.get('historyLimit') + ' 条），收藏 ' +
         PinManager._pins.length + ' 条（' + PinManager.tagStats().length + ' 个标签），发送确认=' +
         Settings.get('sendMode') + '，输入补全=' + Settings.get('inlineSuggest'));
