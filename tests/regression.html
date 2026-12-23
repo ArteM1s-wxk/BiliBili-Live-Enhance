@@ -1,9 +1,6 @@
 <!doctype html>
 <meta charset="utf-8">
 <title>Danmaku Shell 回归测试</title>
-<div class="chat"><textarea placeholder="发送弹幕"></textarea><button>发送</button></div>
-<form><button type="button">发送验证码</button></form>
-<pre id="results"></pre>
 <script>
 const store = new Map();
 const prefix = 'bili_live_danmaku_shell_';
@@ -19,11 +16,39 @@ window.Date = class extends RealDate {
   constructor(...args) { super(...(args.length ? args : [now])); }
   static now() { return now; }
 };
-const out = document.querySelector('pre');
+const out = document.createElement('pre');
+out.id = 'results';
 window.onerror = message => { out.textContent += 'ERROR ' + message; };
+// 替代站点网络层，测试过程中不会访问真实的发送接口。
+const api = 'https://api.live.bilibili.com/msg/send';
+const requests = [];
+const unsafeWindow = { location: window.location };
+unsafeWindow.fetch = (url, options) => new Promise((resolve, reject) => {
+  requests.push({ url, options, reject, reply: (data, status = 200) =>
+    resolve(new Response(JSON.stringify(data), { status })) });
+});
+unsafeWindow.XMLHttpRequest = class extends EventTarget {
+  open(method, url) { this.url = url; }
+  send(body) { this.body = body; }
+  reply(data, json = false) {
+    this.status = 200;
+    this.responseType = json ? 'json' : 'text';
+    if (json) this.response = data;
+    else this.responseText = JSON.stringify(data);
+    this.dispatchEvent(new Event('loadend'));
+  }
+};
+const originalFetch = unsafeWindow.fetch;
 </script>
 <script src="/shell.js"></script>
 <script>
+const installedEarly = document.body === null && unsafeWindow.fetch !== originalFetch;
+const { fetch, XMLHttpRequest } = unsafeWindow;
+</script>
+<div class="chat"><textarea placeholder="发送弹幕"></textarea><button>发送</button></div>
+<form><button type="button">发送验证码</button></form>
+<script>
+document.body.appendChild(out);
 const input = document.querySelector('textarea');
 const button = document.querySelector('button');
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -51,7 +76,13 @@ function room(id) {
 const read = key => store.get(prefix + key);
 async function run() {
   const { Settings, HistoryManager, PinManager } = window.__BDS__;
+  check(installedEarly, '正文加载前接入页面网络层');
   check(Settings.get('backupDays') === 0, '默认不提醒');
+  check(Settings.get('sendMode') === 'server', '默认服务器确认');
+  GM_setValue(prefix + 'settings', { confirmSend: false });
+  Settings.load();
+  check(Settings.get('sendMode') === 'instant', '旧版关闭确认迁移为立即记录');
+  Settings.set('sendMode', 'clear');
   input.focus();
   input.value = '/pin 不应执行';
   check(document.querySelector('form button').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
@@ -134,6 +165,124 @@ async function run() {
   const exportButton = [...document.querySelectorAll('div')].find(el => el.textContent === '导出 JSON');
   exportButton.click();
   check(downloads === 2 && read('lastExport_101') === now, '设置面板导出重置时间');
+  room(404);
+  Settings.set('sendMode', 'server');
+  const latest = () => [...document.querySelectorAll('[data-bds-send]')].at(-1);
+  const saved = text => HistoryManager._history.some(item => item.text === text);
+  function sendXHR(text, click = false) {
+    submit(text, click);
+    input.value = '';
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', api + '?example=1');
+    const form = new FormData();
+    form.set('msg', text);
+    xhr.send(form);
+    return xhr;
+  }
+  function sendFetch(text) {
+    submit(text);
+    input.value = '';
+    return fetch(api, { method: 'POST', body: new URLSearchParams({ msg: text }) });
+  }
+  const normal = { code: 0, message: '' };
+  const first = sendXHR('第一次');
+  now += 100;
+  const second = sendFetch('第二次');
+  await wait(400);
+  check(!HistoryManager.length, '清空输入框不代表接口正常');
+  requests.pop().reply(normal);
+  check((await (await second).json()).code === 0, '站点仍能读取原始 fetch 响应');
+  await wait(50);
+  check(saved('第二次') && !saved('第一次'), '并发请求独立匹配');
+  first.reply({ code: '0', msg: '' }, true);
+  check(HistoryManager._history.map(item => item.text).join() === '第一次,第二次', '乱序响应保持提交顺序');
+  sendXHR('失败原文', true).reply({ code: 0, message: 'f' });
+  check(!saved('失败原文') && latest().innerText.includes('疑似全站屏蔽'), '点击发送 f 反馈');
+  input.value = '新草稿';
+  latest().querySelector('button').click();
+  check(input.value === '新草稿', '恢复不覆盖新草稿');
+  input.value = '';
+  latest().querySelector('button').click();
+  check(input.value === '失败原文' && !latest(), '手动恢复不发送');
+  sendXHR('房间限制').reply({ code: 0, message: '', msg: 'K' });
+  check(latest().innerText.includes('疑似直播间屏蔽') && !saved('房间限制'), '兼容 msg 和大写 K');
+  Settings.set('saveFailed', true);
+  sendXHR('频率').reply({ code: 10030, message: '频率过快' });
+  check(latest().innerText.includes('频率过快') && saved('频率'), '非零错误码和可选失败历史');
+  for (const reply of [{ code: 0, msg: 'other' }, {}, { code: 0 }, { code: null, msg: '' }]) {
+    sendXHR('未知').reply(reply);
+    check(latest().dataset.bdsSend === 'unknown' && !saved('未知'), '异常响应不记历史 ' + JSON.stringify(reply));
+  }
+  const failedFetch = sendFetch('断网');
+  requests.pop().reject(new Error('offline'));
+  await failedFetch.catch(() => {});
+  check(latest().innerText.includes('网络异常') && !saved('断网'), '网络失败不误判');
+  Settings.set('showFailure', false);
+  const last = latest();
+  sendXHR('静默').reply({ code: 0, msg: 'k' });
+  check(latest() === last, '关闭失败提示');
+  Settings.set('showFailure', true);
+  Settings.set('showSuccess', true);
+  sendXHR('正常').reply(normal);
+  check(document.body.innerText.includes('接口返回正常'), '可选成功提示');
+  const late = sendXHR('原房间');
+  room(505);
+  late.reply(normal);
+  check(!latest() && !HistoryManager.length && read('history_404').some(item => item.text === '原房间'), '迟到响应只保存到原房间');
+  Settings.set('sendMode', 'instant');
+  submit('立即记录');
+  check(saved('立即记录'), '立即记录模式无需响应');
+  Settings.set('sendMode', 'server');
+  const beforeClear = sendXHR('清空前');
+  HistoryManager.clear();
+  beforeClear.reply(normal);
+  check(!HistoryManager.length, '迟到响应不会恢复已清空历史');
+  submit('限定范围');
+  for (const [method, url, text] of [
+    ['GET', api, '限定范围'],
+    ['POST', api + '/other', '限定范围'],
+    ['POST', 'https://example.org/msg/send', '限定范围'],
+    ['POST', api, '另一条消息'],
+  ]) {
+    const unrelated = new XMLHttpRequest();
+    unrelated.open(method, url);
+    unrelated.send(new URLSearchParams({ msg: text }));
+    unrelated.reply(normal);
+  }
+  check(!HistoryManager.length, '忽略无关方法、域名、路径和文本');
+  const matched = new XMLHttpRequest();
+  matched.open('POST', api);
+  matched.send(new URLSearchParams({ msg: '限定范围' }).toString());
+  matched.reply(normal);
+  check(saved('限定范围'), '识别 URL 编码的表单');
+  const broken = sendFetch('网关异常');
+  requests.pop().reply(normal, 502);
+  await broken;
+  await wait(30);
+  check(!saved('网关异常') && latest().innerText.includes('HTTP 502'), 'HTTP 错误不误报正常');
+  submit('没有请求');
+  input.value = '';
+  const timeout = sendXHR('超时');
+  await wait(8100);
+  timeout.reply(normal);
+  check(!saved('超时') && latest().innerText.includes('超时'), '超时和迟到回调不误记');
+  check(!saved('没有请求') && document.body.innerText.includes('未检测到对应的发送请求'), '无请求时不回退到清空检测');
+  const notice = latest();
+  await wait(4050);
+  check(notice.isConnected && notice.style.opacity === '0', '空闲提示开始淡出');
+  notice.dispatchEvent(new MouseEvent('mouseenter'));
+  await wait(1500);
+  check(notice.isConnected && notice.style.opacity === '1' && document.querySelectorAll('[data-bds-send]').length === 1,
+    '淡出中悬停立即恢复，其他提示独立消失');
+  notice.querySelector('button').focus();
+  notice.dispatchEvent(new MouseEvent('mouseleave'));
+  await wait(5300);
+  check(notice.isConnected && notice.style.opacity === '1', '移开鼠标后键盘焦点仍能保留提示');
+  input.focus();
+  await wait(3800);
+  check(notice.isConnected && notice.style.opacity === '1', '离开提示后重新计时');
+  await wait(1600);
+  check(!notice.isConnected && !latest(), '淡出结束移除提示');
   out.textContent += 'PASS';
 }
 window.addEventListener('load', () => run().catch(err => { out.textContent += err.stack; }));

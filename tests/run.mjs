@@ -24,7 +24,7 @@ await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 try {
   const { stdout } = await promisify(execFile)(browser, [
     '--headless', '--no-first-run', '--disable-background-networking',
-    '--virtual-time-budget=10000', '--dump-dom',
+    '--virtual-time-budget=30000', '--dump-dom',
     'http://127.0.0.1:' + server.address().port + '/101',
   ], { timeout: 30000, windowsHide: true });
   const result = stdout.match(/<pre id="results">([\s\S]*?)<\/pre>/)?.[1];

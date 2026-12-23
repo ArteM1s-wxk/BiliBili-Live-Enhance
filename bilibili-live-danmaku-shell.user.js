@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Bilibili Live Danmaku Shell
 // @namespace    https://github.com/ArteM1s-wxk/BiliBili-Live-Enhance
-// @version      1.0.3
-// @description  为 Bilibili 直播间弹幕输入框增加类 Shell 的历史记录、搜索翻页、收藏标签、快捷补全与快捷编辑功能
+// @version      1.0.4
+// @description  为 Bilibili 直播间弹幕输入框增加类 Shell 的历史记录、搜索翻页、收藏标签、快捷补全与发送反馈
 // @author       ArteM1s-wxk
 // @license      MIT
 // @homepageURL  https://github.com/ArteM1s-wxk/BiliBili-Live-Enhance
@@ -10,6 +10,8 @@
 // @downloadURL  https://raw.githubusercontent.com/ArteM1s-wxk/BiliBili-Live-Enhance/main/bilibili-live-danmaku-shell.user.js
 // @updateURL    https://raw.githubusercontent.com/ArteM1s-wxk/BiliBili-Live-Enhance/main/bilibili-live-danmaku-shell.user.js
 // @match        https://live.bilibili.com/*
+// @run-at       document-start
+// @grant        unsafeWindow
 // @grant        GM_getValue
 // @grant        GM_setValue
 // ==/UserScript==
@@ -35,7 +37,7 @@
     OBSERVER_DEBOUNCE_MS: 300,
     // knownInput 注册表的最低分：低于它说明既没有弹幕语义、也不在聊天区
     KNOWN_INPUT_MIN_SCORE: 45,
-    // 发送确认的三次采样时刻（毫秒）：站点清空输入框才算发送成功
+    // 仅兼容模式使用输入框采样
     SEND_CONFIRM_DELAYS: [0, 350, 1200],
     // 输入补全：最少几个字符触发，最多显示几条候选
     SUGGEST_MIN_CHARS: 2,
@@ -68,7 +70,7 @@
     _loadedPath = window.location.pathname;
     var current = getRoomId();
     if (current === _loadedRoomId) return;
-    SendTracker.cancel();
+    SendTracker.leaveRoom();
     if (UI._toastEl && UI._toastEl === reminderToast) {
       reminderToast.remove();
       UI._toastEl = null;
@@ -149,7 +151,7 @@
   function buildExportPayload() {
     return {
       app: 'bili-live-danmaku-shell',
-      version: '1.0.3',
+      version: '1.0.4',
       exportedAt: new Date().toISOString(),
       roomId: getRoomId(),
       history: HistoryManager.toExport(),
@@ -290,18 +292,36 @@
 
   // ── Settings ──────────────────────────────────────────────────
   //
-  // 设置是全局的（不按房间区分）：confirmSend 控制历史记录时机，
+  // 设置是全局的（不按房间区分）：sendMode 控制历史记录时机，
   // historyLimit 只控制 /his 面板与搜索能看到最近多少条，不会删除已保存数据。
 
   var SETTINGS_KEY = CONFIG.STORAGE_PREFIX + '_settings';
 
   const SETTINGS_SCHEMA = [
     {
-      key: 'confirmSend',
-      type: 'boolean',
-      default: true,
-      label: '发送确认后记入历史',
-      desc: '开启：输入框被清空（发送成功）才记录；关闭：按 Enter / 点发送即记录',
+      key: 'sendMode', type: 'enum', default: 'server',
+      label: '发送确认方式',
+      desc: '推荐服务器响应。清空检测可能误记失败弹幕，立即记录不检查结果。',
+      options: [
+        { value: 'server', label: '服务器响应' },
+        { value: 'clear', label: '清空检测' },
+        { value: 'instant', label: '立即记录' },
+      ],
+    },
+    {
+      key: 'showFailure', type: 'boolean', default: true,
+      label: '失败或未确认时提示',
+      desc: '服务器响应模式下显示原因，可手动恢复原文',
+    },
+    {
+      key: 'saveFailed', type: 'boolean', default: false,
+      label: '失败弹幕记入历史',
+      desc: '仅记录接口明确报错或疑似屏蔽的弹幕，未确认的仍不记录',
+    },
+    {
+      key: 'showSuccess', type: 'boolean', default: false,
+      label: '接口返回正常时提示',
+      desc: '仅表示服务器响应正常，无法确认其他观众是否可见',
     },
     {
       key: 'historyLimit',
@@ -373,12 +393,13 @@
   }
 
   const Settings = {
-    _data: { confirmSend: true, historyLimit: 100, inlineSuggest: 'history', arrowPriority: 'history', backupDays: 0 },
+    _data: Object.fromEntries(SETTINGS_SCHEMA.map(def => [def.key, def.default])),
 
     load() {
       try {
         var raw = GM_getValue(SETTINGS_KEY, null);
         if (raw && typeof raw === 'object') {
+          if (!raw.sendMode && raw.confirmSend === false) this._data.sendMode = 'instant';
           for (var i = 0; i < SETTINGS_SCHEMA.length; i++) {
             var def = SETTINGS_SCHEMA[i];
             if (!Object.prototype.hasOwnProperty.call(raw, def.key)) continue;
@@ -625,22 +646,33 @@
       }
     },
 
-    save(text) {
-      var t = text.trim();
+    save(text, room = _loadedRoomId, ts = Date.now()) {
+      const t = text.trim();
       if (!t) return;
-      // 去重：先删除旧记录，再追加到末尾
-      for (var i = this._history.length - 1; i >= 0; i--) {
-        if (this._history[i].text === t) {
-          this._history.splice(i, 1);
+      // 切房后迟到的响应只合并到原房间，不替换当前房间的内存数据。
+      const current = room === _loadedRoomId;
+      let history = this._history;
+      try {
+        if (!current) {
+          const raw = GM_getValue(storageKey('history', room), []);
+          history = raw.map(normalizeHistoryEntry).filter(Boolean);
         }
+        if (history.some(item => item.text === t && item.ts > ts)) return;
+        history = history.filter(item => item.text !== t);
+        const later = history.findIndex(item => item.ts > ts);
+        history.splice(later < 0 ? history.length : later, 0, { text: t, ts });
+        history = history.slice(-CONFIG.MAX_HISTORY);
+        if (!current) {
+          GM_setValue(storageKey('history', room), history);
+          return;
+        }
+      } catch (err) {
+        console.warn(LOG_PREFIX, '合并历史失败', err);
+        return;
       }
-      this._history.push({ text: t, ts: Date.now() });
-      // 存储只受硬上限约束；historyLimit 只决定面板展示多少，见 getAll()
-      while (this._history.length > CONFIG.MAX_HISTORY) {
-        this._history.shift();
-      }
+      this._history = history;
       this.persist();
-      this._index = this._history.length;
+      this._index = history.length;
       this._draft = '';
       this._browseValue = null;
     },
@@ -711,6 +743,10 @@
     },
 
     clear() {
+      // 清空前发出的请求仍可提示结果，但不能重新填回已清除的历史。
+      for (const p of SendTracker.pending) {
+        if (p.room === _loadedRoomId) p.skipHistory = true;
+      }
       this._history = [];
       this._index = 0;
       this._draft = '';
@@ -769,74 +805,239 @@
   };
 
   // ── SendTracker ───────────────────────────────────────────────
-  //
-  // B 站发送成功后会把输入框清空；被拒绝（超长、禁言、频率限制）时内容
-  // 留在原地。所以用"输入框被清空"作为发送成功的唯一信号，按几个时间点
-  // 采样（部分框架要等接口返回后才清空）。confirmSend 关闭时退回旧行为。
+  // 只关联用户已在输入框提交的弹幕。服务器响应正常不代表其他观众可见。
+  function unconfirmed(reason) {
+    return { state: 'unknown', reason };
+  }
+
+  function classifySend(data) {
+    if (!data || !/^-?\d+$/.test(String(data.code)) ||
+        !['string', 'number'].includes(typeof data.code)) return unconfirmed('响应缺少有效状态码');
+    const fields = [data.message, data.msg].filter(v => v != null);
+    const messages = fields.filter(v => typeof v === 'string').map(v => v.trim());
+    const detail = messages.find(Boolean);
+    if (Number(data.code) !== 0) {
+      return { state: 'failed', reason: (detail || '服务器拒绝发送').slice(0, 120) + '（' + data.code + '）' };
+    }
+    const flag = messages.find(v => /^[fk]$/i.test(v));
+    if (flag) return { state: 'failed', reason: flag.toLowerCase() === 'f' ? '疑似全站屏蔽' : '疑似直播间屏蔽' };
+    if (!messages.length || messages.length !== fields.length) return unconfirmed('响应格式异常');
+    if (detail) return unconfirmed('服务器提示：' + detail.slice(0, 120));
+    return { state: 'ok' };
+  }
 
   const SendTracker = {
-    _pending: null,
-    _timers: [],
+    pending: new Set(),
+    notices: null,
+    dismissals: new Map(),
 
     arm(text, input) {
-      var t = String(text || '').trim();
-      if (!t || !input) return;
-      this.cancel();
-      if (!Settings.get('confirmSend')) {
-        HistoryManager.save(t);
-        return;
-      }
-      var self = this;
-      this._pending = { text: t, input: input, room: _loadedRoomId };
-      for (var i = 0; i < CONFIG.SEND_CONFIRM_DELAYS.length; i++) {
-        (function (delay, isLast) {
-          self._timers.push(setTimeout(function () {
-            self._check(isLast);
+      const mode = Settings.get('sendMode');
+      text = text.trim();
+      if (!text || !input) return;
+      if (mode === 'instant') return HistoryManager.save(text);
+      const p = { text, room: _loadedRoomId, ts: Date.now(), mode, timers: [], bound: false };
+      this.pending.add(p);
+      if (mode === 'clear') {
+        // 同一个输入框的清空只确认最后一次提交。
+        for (const older of this.pending) {
+          if (older !== p && older.mode === 'clear') this.drop(older);
+        }
+        for (const delay of CONFIG.SEND_CONFIRM_DELAYS) {
+          p.timers.push(setTimeout(() => {
+            if (p.room !== getRoomId() || !isConnected(input)) return this.drop(p);
+            if (!InputAdapter.getValue(input).trim()) {
+              this.drop(p);
+              if (!p.skipHistory) HistoryManager.save(text);
+            } else if (delay === CONFIG.SEND_CONFIRM_DELAYS.at(-1)) this.drop(p);
           }, delay));
-        })(CONFIG.SEND_CONFIRM_DELAYS[i], i === CONFIG.SEND_CONFIRM_DELAYS.length - 1);
-      }
-    },
-
-    cancel() {
-      this._clearTimers();
-      this._pending = null;
-    },
-
-    _check(isLast) {
-      var p = this._pending;
-      if (!p) return;
-      if (p.room !== getRoomId() || p.room !== _loadedRoomId || !isConnected(p.input)) {
-        this._pending = null;
-        this._clearTimers();
+        }
         return;
       }
-      var current = '';
-      try {
-        current = String(InputAdapter.getValue(p.input) || '').trim();
-      } catch (e) { /* ignore */ }
-      if (current === '') {
-        this._commit(p);
-        return;
-      }
-      if (isLast) {
-        // 超时仍未清空：发送失败（或用户自己改过内容），不写历史
-        this._pending = null;
-      }
+      p.timers.push(setTimeout(() => {
+        this.finish(p, unconfirmed(p.bound ? '等待响应超时' : '未检测到对应的发送请求'));
+      }, 8000));
     },
 
-    _commit(p) {
-      this._clearTimers();
-      this._pending = null;
-      HistoryManager.save(p.text);
+    drop(p) {
+      p.timers.forEach(id => clearTimeout(id));
+      this.pending.delete(p);
     },
 
-    _clearTimers() {
-      for (var i = 0; i < this._timers.length; i++) {
-        clearTimeout(this._timers[i]);
+    leaveRoom() {
+      for (const p of this.pending) if (!p.bound) this.drop(p);
+      for (const close of this.dismissals.values()) close();
+    },
+
+    bind(body, opaqueRequest = false) {
+      const room = getRoomId();
+      const waiting = [...this.pending].filter(p => !p.bound && p.mode === 'server' && p.room === room);
+      if (!waiting.length) return;
+      // 仅读取 msg 做匹配，不保留请求体。无法读取时只接受唯一候选。
+      let msg;
+      if (body && typeof body.get === 'function') msg = body.get('msg');
+      else if (typeof body === 'string') {
+        msg = body.trimStart().startsWith('{') ? JSON.parse(body).msg : new URLSearchParams(body).get('msg');
       }
-      this._timers = [];
+      const p = typeof msg === 'string' ? waiting.find(item => item.text === msg.trim())
+        : (opaqueRequest && waiting.length === 1 ? waiting[0] : null);
+      if (p) p.bound = true;
+      return p;
+    },
+
+    finish(p, result) {
+      if (!this.pending.has(p)) return;
+      this.drop(p);
+      if (!p.skipHistory && (result.state === 'ok' || (result.state === 'failed' && Settings.get('saveFailed')))) {
+        HistoryManager.save(p.text, p.room, p.ts);
+      }
+      if (p.room !== getRoomId() || p.room !== _loadedRoomId) return;
+      if (result.state === 'ok') {
+        if (Settings.get('showSuccess')) UI.showToast('弹幕发送接口返回正常');
+      } else if (Settings.get('showFailure')) this.showNotice(p, result);
+    },
+
+    showNotice(p, result) {
+      function add(parent, tag, text, styles) {
+        const el = document.createElement(tag);
+        el.textContent = text;
+        for (const [key, value] of Object.entries(styles)) el.style.setProperty(key, value, 'important');
+        parent.appendChild(el);
+        return el;
+      }
+      if (!this.notices) {
+        this.notices = add(document.body, 'div', '', {
+          position: 'fixed', bottom: '120px', right: '20px', 'z-index': '2147483647',
+          width: 'min(320px, 90vw)', 'max-height': '45vh', 'overflow-y': 'auto',
+        });
+        this.notices.setAttribute('aria-live', 'polite');
+      }
+      const list = this.notices;
+      const card = add(list, 'div', '', {
+        background: '#20232b', color: '#fff', padding: '14px', 'border-radius': '12px',
+        'margin-top': '8px', 'font-size': '14px', 'line-height': '1.6', 'overflow-wrap': 'anywhere',
+      });
+      card.setAttribute('data-bds-send', result.state);
+      const failed = result.state === 'failed';
+      add(card, 'strong', (failed ? '发送失败 · ' : '发送未确认 · ') + result.reason,
+        { color: failed ? '#ff9696' : '#ffd183' });
+      add(card, 'div', p.text, { margin: '6px 0', 'white-space': 'pre-wrap' });
+      const button = { cursor: 'pointer', padding: '5px 10px', border: '0', 'border-radius': '6px',
+        background: '#36424f', color: '#fff', 'margin-right': '8px', 'font-size': '13px' };
+      const fadeMs = 1200;
+      let timer, hovered = false, focused = false;
+      const close = () => {
+        clearTimeout(timer);
+        this.dismissals.delete(card);
+        card.remove();
+        if (!list.children.length && this.notices === list) {
+          list.remove();
+          this.notices = null;
+        }
+      };
+      this.dismissals.set(card, close);
+      const restart = () => {
+        clearTimeout(timer);
+        if (!this.dismissals.has(card)) return;
+        card.style.setProperty('transition', 'none', 'important');
+        card.style.setProperty('opacity', '1', 'important');
+        if (hovered || focused) return;
+        timer = setTimeout(() => {
+          card.style.setProperty('transition', 'opacity ' + fadeMs + 'ms ease-out', 'important');
+          card.style.setProperty('opacity', '0', 'important');
+          timer = setTimeout(close, fadeMs);
+        }, 4000);
+      };
+      card.addEventListener('mouseenter', () => { hovered = true; restart(); });
+      card.addEventListener('mouseleave', () => { hovered = false; restart(); });
+      card.addEventListener('focusin', () => { focused = true; restart(); });
+      card.addEventListener('focusout', e => { focused = card.contains(e.relatedTarget); restart(); });
+      add(card, 'button', '恢复到输入框', button).onclick = () => {
+        if (p.room !== getRoomId() || p.room !== _loadedRoomId) return close();
+        const input = resolveKnownInput(false);
+        if (!input) return UI.showToast('暂未找到弹幕输入框');
+        if (InputAdapter.getValue(input)) return UI.showToast('请先处理输入框中的草稿');
+        // 恢复时保护以命令符开头的原文，避免再次回车执行命令。
+        InputAdapter.setValue(input, p.text.startsWith('/') ? '/' + p.text : p.text);
+        InputAdapter.moveCursorToEnd(input);
+        close();
+      };
+      add(card, 'button', '关闭', button).onclick = close;
+      if (list.children.length > 5) this.dismissals.get(list.firstElementChild)();
+      list.scrollTop = list.scrollHeight;
+      hovered = card.matches(':hover');
+      restart();
     },
   };
+
+  // 原请求始终由站点发起，原样返回 Promise / XHR，不消费站点的响应流。
+  function installSendObserver() {
+    const page = typeof unsafeWindow === 'undefined' ? window : unsafeWindow;
+    function matches(method, raw) {
+      if (String(method).toUpperCase() !== 'POST') return false;
+      const url = new URL(raw, page.location.href);
+      return url.origin === 'https://api.live.bilibili.com' && url.pathname === '/msg/send';
+    }
+    function complete(p, status, data) {
+      const result = status >= 200 && status < 300 ? classifySend(data)
+        : unconfirmed(status ? 'HTTP ' + status : '网络异常或请求取消');
+      SendTracker.finish(p, result);
+    }
+    try {
+      const fetch = page.fetch;
+      if (fetch) page.fetch = function (resource, init) {
+        let p;
+        try {
+          if (SendTracker.pending.size && matches(init?.method || resource?.method, resource?.url || resource)) {
+            p = SendTracker.bind(init?.body, !!resource?.url && init?.body === undefined);
+          }
+        } catch (_) { /* 识别失败不影响原请求 */ }
+        let response;
+        try { response = fetch.apply(this, arguments); }
+        catch (err) {
+          if (p) complete(p, 0);
+          throw err;
+        }
+        if (p && typeof response?.then === 'function') {
+          response.then(async res => {
+            let data;
+            try { data = await res.clone().json(); } catch (_) { /* 无法确认 */ }
+            complete(p, res.status, data);
+          }, () => complete(p, 0)).catch(() => console.warn(LOG_PREFIX, '处理发送响应失败'));
+        }
+        return response;
+      };
+    } catch (_) { console.warn(LOG_PREFIX, '无法观察 fetch'); }
+
+    try {
+      const proto = page.XMLHttpRequest.prototype;
+      const open = proto.open, send = proto.send;
+      const targets = new WeakSet();
+      proto.open = function (method, url) {
+        const result = open.apply(this, arguments);
+        targets.delete(this);
+        try { if (matches(method, url)) targets.add(this); } catch (_) { /* 忽略 */ }
+        return result;
+      };
+      proto.send = function (body) {
+        let p;
+        try {
+          p = targets.has(this) && SendTracker.bind(body);
+          if (p) this.addEventListener('loadend', () => {
+            let data;
+            try { data = this.responseType === 'json' ? this.response : JSON.parse(this.responseText); }
+            catch (_) { /* 无法确认 */ }
+            complete(p, this.status, data);
+          }, { once: true });
+        } catch (_) { /* 识别失败不影响原请求 */ }
+        try { return send.apply(this, arguments); }
+        catch (err) {
+          if (p) complete(p, 0);
+          throw err;
+        }
+      };
+    } catch (_) { console.warn(LOG_PREFIX, '无法观察 XMLHttpRequest'); }
+  }
 
   // ── PinManager ────────────────────────────────────────────────
   //
@@ -3633,7 +3834,7 @@
     var target = e.target;
     if (!target || target === document.body || target === document.documentElement) return false;
     if (target === input || (input && input.contains && input.contains(target))) return false;
-    if (UI.panelContains(target)) return false;
+    if (UI.panelContains(target) || SendTracker.notices?.contains(target)) return false;
 
     var node = target;
     var depth = 0;
@@ -3729,10 +3930,10 @@
       InlineSuggest.init();
       resolveKnownInput(true);
       watchKnownInput();
-      console.log(LOG_PREFIX, 'v1.0.3 启动完成，房间 ' + getRoomId() +
+      console.log(LOG_PREFIX, 'v1.0.4 启动完成，房间 ' + getRoomId() +
         '，历史 ' + HistoryManager.length + ' 条（面板显示最近 ' + Settings.get('historyLimit') + ' 条），收藏 ' +
         PinManager._pins.length + ' 条（' + PinManager.tagStats().length + ' 个标签），发送确认=' +
-        (Settings.get('confirmSend') ? '开' : '关') + '，输入补全=' + Settings.get('inlineSuggest'));
+        Settings.get('sendMode') + '，输入补全=' + Settings.get('inlineSuggest'));
       UI.showToast('Danmaku Shell 已就绪');
       checkBackupReminder();
       window.addEventListener('popstate', ensureRoomContext);
@@ -3748,6 +3949,7 @@
     }
   }
 
+  installSendObserver();
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', main);
   } else {
