@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili Live Danmaku Shell
 // @namespace    https://github.com/ArteM1s-wxk/BiliBili-Live-Enhance
-// @version      1.1.0
+// @version      1.2.0
 // @description  Bilibili 直播间弹幕历史、跨房间搜索、全局收藏、快捷补全、发送反馈与全量备份
 // @author       ArteM1s-wxk
 // @license      MIT
@@ -25,7 +25,7 @@
     'color:#00a1d6;font-weight:bold', 'color:inherit');
 
   const LOG_PREFIX = '[BiliDanmakuShell]';
-  const VERSION = '1.1.0';
+  const VERSION = '1.2.0';
   const CONFIG = {
     STORAGE_PREFIX: 'bili_live_danmaku_shell',
     // 本地存储的硬上限；面板显示多少由设置里的 historyLimit 决定，互不影响
@@ -439,6 +439,7 @@
         if (plan.full) {
           GlobalPins.load();
           Settings.load();
+          refreshTheme();
           UI.hideAllPanels();
         } else if (!onDone) UI.hideAllPanels();
         let msg = (plan.full ? '全量导入完成：' : '导入完成：') + plan.summary;
@@ -461,6 +462,16 @@
   var SETTINGS_KEY = CONFIG.STORAGE_PREFIX + '_settings';
 
   const SETTINGS_SCHEMA = [
+    {
+      key: 'theme', type: 'enum', default: 'auto',
+      label: '界面主题',
+      desc: '面板、补全和提示一起切换',
+      options: [
+        { value: 'auto', label: '跟随系统' },
+        { value: 'light', label: '浅色' },
+        { value: 'dark', label: '深色' },
+      ],
+    },
     {
       key: 'sendMode', type: 'enum', default: 'server',
       label: '发送确认方式',
@@ -602,6 +613,7 @@
         this._data[key] = !!value;
       }
       try {
+        if (key === 'theme') refreshTheme();
         GM_setValue(SETTINGS_KEY, this._data);
         if ((key === 'backupDays' || key === 'backupScope') && this._data.backupDays) backupBaseline();
       } catch (e) {
@@ -1064,20 +1076,21 @@
           position: 'fixed', bottom: '120px', right: '20px', 'z-index': '2147483647',
           width: 'min(320px, 90vw)', 'max-height': '45vh', 'overflow-y': 'auto',
         });
+        applyTheme(this.notices);
         this.notices.setAttribute('aria-live', 'polite');
       }
       const list = this.notices;
       const card = add(list, 'div', '', {
-        background: '#20232b', color: '#fff', padding: '14px', 'border-radius': '12px',
+        background: colors.panelBg, color: colors.textPrimary, border: '1px solid ' + colors.border, padding: '14px', 'border-radius': '12px',
         'margin-top': '8px', 'font-size': '14px', 'line-height': '1.6', 'overflow-wrap': 'anywhere',
       });
       card.setAttribute('data-bds-send', result.state);
       const failed = result.state === 'failed';
       add(card, 'strong', (failed ? '发送失败 · ' : '发送未确认 · ') + result.reason,
-        { color: failed ? '#ff9696' : '#ffd183' });
+        { color: failed ? colors.danger : colors.warning });
       add(card, 'div', p.text, { margin: '6px 0', 'white-space': 'pre-wrap' });
       const button = { cursor: 'pointer', padding: '5px 10px', border: '0', 'border-radius': '6px',
-        background: '#36424f', color: '#fff', 'margin-right': '8px', 'font-size': '13px' };
+        background: colors.surface, color: colors.textPrimary, 'margin-right': '5px', 'font-size': '13px' };
       const fadeMs = 1200;
       let timer;
       const close = () => {
@@ -1502,17 +1515,132 @@
 
   // ── UI ────────────────────────────────────────────────────────
 
-  const UI = {
-    _theme: {
-      panelBg: 'rgba(22, 22, 24, 0.97)',
-      panelBorder: '1px solid rgba(255, 255, 255, 0.08)',
-      textPrimary: '#e8e8e8',
-      textSecondary: '#999',
-      textMuted: '#555',
-      accent: '#00a1d6',
-      starGold: '#f0c040',
+  // 样式变量只挂在脚本自身的根元素上，主题变化时保留面板内容和焦点。
+  const palettes = {
+    dark: {
+      panelBg: '#181e28', textPrimary: '#f2f6fc', textSecondary: '#c1cbd9', textMuted: '#99a9bd',
+      accent: '#67d5ff', onAccent: '#072638', starGold: '#ffd166', danger: '#ff999e', warning: '#ffce83',
+      surface: '#252e3d', hover: '#303e50', field: '#111721', line: '#303947', border: '#43516a',
+      selected: '#183e54', shadow: '0 14px 44px rgba(0,0,0,.38), 0 2px 8px rgba(0,0,0,.16)',
     },
+    light: {
+      panelBg: '#ffffff', textPrimary: '#18263a', textSecondary: '#40526a', textMuted: '#586b82',
+      accent: '#006b92', onAccent: '#ffffff', starGold: '#a66400', danger: '#b32338', warning: '#914900',
+      surface: '#edf2f8', hover: '#e1eaf4', field: '#f6f9fc', line: '#e3eaf1', border: '#c8d5e3',
+      selected: '#d8f1fc', shadow: '0 14px 44px rgba(18,45,72,.19), 0 2px 8px rgba(18,45,72,.09)',
+    },
+  };
+  const colors = Object.fromEntries(Object.keys(palettes.dark).map(k => [k, 'var(--bds-' + k + ')']));
+  const systemDark = window.matchMedia?.('(prefers-color-scheme: dark)');
 
+  function styleElement(el, styles) {
+    for (const [name, value] of Object.entries(styles)) el.style.setProperty(name, value, 'important');
+    return el;
+  }
+
+  function applyTheme(el) {
+    const pref = Settings.get('theme');
+    const name = pref === 'auto' ? (systemDark?.matches === false ? 'light' : 'dark') : pref;
+    el.dataset.bdsTheme = name;
+    el.style.setProperty('color-scheme', name, 'important');
+    for (const [key, value] of Object.entries(palettes[name])) {
+      el.style.setProperty('--bds-' + key, value, 'important');
+    }
+  }
+
+  function refreshTheme() {
+    for (const root of document.querySelectorAll('[data-bds-theme]')) applyTheme(root);
+  }
+
+  // 位置按面板种类保存在本机，避免在导入备份后套用另一块屏幕的坐标。
+  function attachPanelPosition(panel) {
+    const header = panel.querySelector('[data-bds-handle]');
+    const key = CONFIG.STORAGE_PREFIX + '_position_' + panel.dataset.bdsPanel;
+    let position = null;
+    let drag = null;
+    try {
+      const value = GM_getValue(key, null);
+      if (Number.isFinite(value?.x) && Number.isFinite(value?.y)) position = value;
+    } catch (err) { console.warn(LOG_PREFIX, '读取面板位置失败', err); }
+
+    function clamp(x, y) {
+      const maxX = document.documentElement.clientWidth - panel.offsetWidth - 10;
+      const maxY = window.innerHeight - panel.offsetHeight - 10;
+      return { x: Math.max(10, Math.min(x, maxX)), y: Math.max(10, Math.min(y, maxY)) };
+    }
+    function place(x = position?.x, y = position?.y) {
+      if (Number.isFinite(x) && Number.isFinite(y)) {
+        const point = clamp(x, y);
+        styleElement(panel, { left: point.x + 'px', top: point.y + 'px', bottom: 'auto', transform: 'none' });
+        return point;
+      } else {
+        styleElement(panel, { left: '50%', top: 'auto', bottom: 'min(60px, 6vh)', transform: 'translateX(-50%)' });
+      }
+    }
+    function save() {
+      try { GM_setValue(key, position); }
+      catch (err) { UI.showToast('位置仅本次生效，无法写入本地存储'); }
+    }
+    function reset() {
+      position = null;
+      place();
+      save();
+    }
+    function move(event) {
+      if (!drag || event.pointerId !== drag.id) return;
+      const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
+      if (!drag.moved && Math.hypot(dx, dy) < 4) return;
+      drag.moved = true;
+      position = place(drag.left + dx, drag.top + dy);
+    }
+    function finish(event) {
+      if (!drag || (event?.pointerId != null && event.pointerId !== drag.id)) return;
+      const last = drag;
+      drag = null;
+      window.removeEventListener('pointermove', move, true);
+      window.removeEventListener('pointerup', finish, true);
+      window.removeEventListener('pointercancel', finish, true);
+      window.removeEventListener('blur', finish);
+      if (header.hasPointerCapture(last.id)) header.releasePointerCapture(last.id);
+      header.style.setProperty('cursor', 'grab', 'important');
+      if (event?.type === 'pointerup' && last.moved) save();
+      else {
+        position = last.previous;
+        place();
+      }
+    }
+    header.addEventListener('pointerdown', event => {
+      if (drag || event.button !== 0 || event.target.closest('button')) return;
+      event.preventDefault();
+      const rect = panel.getBoundingClientRect();
+      drag = { id: event.pointerId, x: event.clientX, y: event.clientY,
+        left: rect.left, top: rect.top, previous: position, moved: false };
+      header.style.setProperty('cursor', 'grabbing', 'important');
+      try { header.setPointerCapture(event.pointerId); } catch (_) { /* 由窗口监听兜底 */ }
+      window.addEventListener('pointermove', move, true);
+      window.addEventListener('pointerup', finish, true);
+      window.addEventListener('pointercancel', finish, true);
+      window.addEventListener('blur', finish);
+    });
+    header.addEventListener('lostpointercapture', finish);
+    header.addEventListener('dblclick', event => {
+      if (!event.target.closest('button')) reset();
+    });
+    header.querySelector('[data-bds-action="reset"]').addEventListener('click', reset);
+    // 过滤、翻页、展开标签和窗口缩放都可能改变可用空间。临时收缩不覆盖原坐标。
+    const fit = () => place();
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(fit) : null;
+    observer?.observe(panel);
+    window.addEventListener('resize', fit);
+    place();
+    return () => {
+      finish();
+      observer?.disconnect();
+      window.removeEventListener('resize', fit);
+    };
+  }
+
+  const UI = {
     _toastTimer: null,
     _toastEl: null,
 
@@ -1530,10 +1658,11 @@
       s.setProperty('bottom', '80px', 'important');
       s.setProperty('left', '50%', 'important');
       s.setProperty('transform', 'translateX(-50%) translateY(8px)', 'important');
-      s.setProperty('background-color', 'rgba(30, 30, 30, 0.92)', 'important');
+      applyTheme(el);
+      s.setProperty('background-color', colors.panelBg, 'important');
       s.setProperty('backdrop-filter', 'blur(12px)', 'important');
       s.setProperty('-webkit-backdrop-filter', 'blur(12px)', 'important');
-      s.setProperty('color', '#fff', 'important');
+      s.setProperty('color', colors.textPrimary, 'important');
       s.setProperty('padding', '10px 24px', 'important');
       s.setProperty('border-radius', '20px', 'important');
       s.setProperty('font-size', '13px', 'important');
@@ -1542,9 +1671,11 @@
       s.setProperty('pointer-events', 'none', 'important');
       s.setProperty('transition', 'opacity 0.25s, transform 0.25s', 'important');
       s.setProperty('opacity', '0', 'important');
-      s.setProperty('white-space', 'nowrap', 'important');
-      s.setProperty('border', '1px solid rgba(255,255,255,0.1)', 'important');
-      s.setProperty('box-shadow', '0 4px 16px rgba(0,0,0,0.4)', 'important');
+      s.setProperty('max-width', 'min(85vw, 520px)', 'important');
+      s.setProperty('overflow-wrap', 'anywhere', 'important');
+      s.setProperty('box-sizing', 'border-box', 'important');
+      s.setProperty('border', '1px solid ' + colors.border, 'important');
+      s.setProperty('box-shadow', colors.shadow, 'important');
       document.body.appendChild(el);
       // 入场动画
       requestAnimationFrame(function () {
@@ -1564,92 +1695,92 @@
     },
 
     // 创建面板外壳（公用）
-    _createPanelShell(title, closeCallback, hint) {
-      var panel = document.createElement('div');
-      var s = panel.style;
-      s.setProperty('position', 'fixed', 'important');
-      s.setProperty('bottom', '60px', 'important');
-      s.setProperty('left', '50%', 'important');
-      s.setProperty('transform', 'translateX(-50%)', 'important');
-      s.setProperty('background-color', this._theme.panelBg, 'important');
-      s.setProperty('backdrop-filter', 'blur(20px)', 'important');
-      s.setProperty('-webkit-backdrop-filter', 'blur(20px)', 'important');
-      s.setProperty('color', this._theme.textPrimary, 'important');
-      s.setProperty('border-radius', '12px', 'important');
-      s.setProperty('padding', '16px 20px', 'important');
-      s.setProperty('z-index', '2147483646', 'important');
-      s.setProperty('min-width', '340px', 'important');
-      s.setProperty('max-width', '520px', 'important');
-      s.setProperty('max-height', 'min(560px, calc(100vh - 140px))', 'important');
-      s.setProperty('overflow-y', 'auto', 'important');
-      s.setProperty('box-shadow', '0 8px 32px rgba(0,0,0,0.5), 0 0 0 1px rgba(255,255,255,0.03) inset', 'important');
-      s.setProperty('font-size', '13px', 'important');
-      s.setProperty('line-height', '1.6', 'important');
-      s.setProperty('border', this._theme.panelBorder, 'important');
-
-      // 自定义滚动条
-      s.setProperty('scrollbar-width', 'thin', 'important');
-      s.setProperty('scrollbar-color', 'rgba(255,255,255,0.12) transparent', 'important');
-
-      var header = document.createElement('div');
-      header.textContent = title;
-      header.style.setProperty('font-size', '13px', 'important');
-      header.style.setProperty('font-weight', '500', 'important');
-      header.style.setProperty('color', this._theme.textSecondary, 'important');
-      header.style.setProperty('margin-bottom', '10px', 'important');
-      header.style.setProperty('padding-bottom', '10px', 'important');
-      header.style.setProperty('border-bottom', '1px solid rgba(255,255,255,0.06)', 'important');
-      header.style.setProperty('display', 'flex', 'important');
-      header.style.setProperty('justify-content', 'space-between', 'important');
-      header.style.setProperty('align-items', 'center', 'important');
-
-      var closeBtn = document.createElement('span');
-      closeBtn.textContent = '✕';
-      closeBtn.style.setProperty('cursor', 'pointer', 'important');
-      closeBtn.style.setProperty('font-size', '18px', 'important');
-      closeBtn.style.setProperty('color', '#666', 'important');
-      closeBtn.style.setProperty('padding', '0 4px', 'important');
-      closeBtn.style.setProperty('line-height', '1', 'important');
-      closeBtn.style.setProperty('user-select', 'none', 'important');
-      closeBtn.style.setProperty('transition', 'color 0.15s', 'important');
-      closeBtn.addEventListener('mouseenter', function () {
-        closeBtn.style.setProperty('color', '#ccc', 'important');
+    _createPanelShell(kind, title, closeCallback, hint) {
+      const panel = document.createElement('div');
+      panel.dataset.bdsPanel = kind;
+      panel.setAttribute('role', 'dialog');
+      panel.setAttribute('aria-label', title);
+      applyTheme(panel);
+      const widths = { settings: 520, history: 480, pins: 510, help: 480, clear: 380 };
+      styleElement(panel, {
+        position: 'fixed', display: 'flex', 'flex-direction': 'column', 'box-sizing': 'border-box',
+        width: widths[kind] + 'px', 'max-width': 'calc(100% - 20px)',
+        'max-height': 'min(600px, calc(94vh - 14px))', overflow: 'hidden',
+        'z-index': '2147483646', background: colors.panelBg, color: colors.textPrimary,
+        border: '1px solid ' + colors.border, 'border-radius': '15px', 'box-shadow': colors.shadow,
+        'font-family': 'system-ui, "Microsoft YaHei", sans-serif', 'font-size': '13px', 'line-height': '1.6',
+        'text-align': 'left',
       });
-      closeBtn.addEventListener('mouseleave', function () {
-        closeBtn.style.setProperty('color', '#666', 'important');
+
+      const header = styleElement(document.createElement('div'), {
+        display: 'flex', 'align-items': 'center', gap: '8px', padding: '10px 14px',
+        'border-bottom': '1px solid ' + colors.line, 'user-select': 'none', 'touch-action': 'none',
+        cursor: 'grab', 'flex-shrink': '0',
       });
-      closeBtn.addEventListener('click', closeCallback);
-      header.appendChild(closeBtn);
-      panel.appendChild(header);
-
-      var body = document.createElement('div');
-      panel.appendChild(body);
-
+      header.dataset.bdsHandle = kind;
+      header.title = '拖动标题栏移动面板，双击恢复默认位置';
+      const grip = styleElement(document.createElement('span'), {
+        background: 'radial-gradient(circle, ' + colors.textMuted + ' 1.2px, transparent 1.4px) 0 0 / 5px 5px',
+        width: '10px', height: '15px', 'flex-shrink': '0',
+      });
+      grip.setAttribute('aria-hidden', 'true');
+      const heading = styleElement(document.createElement('span'), {
+        flex: '1', 'font-size': '15px', 'font-weight': '600', color: colors.textPrimary,
+        overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap',
+      });
+      heading.textContent = title;
+      header.append(grip, heading);
+      function control(action, icon, label) {
+        const btn = styleElement(document.createElement('button'), {
+          display: 'inline-grid', 'place-items': 'center', width: '28px', height: '28px',
+          padding: '0', border: 'none', 'border-radius': '7px', cursor: 'pointer',
+          color: colors.textSecondary, background: 'transparent', 'font-size': '18px', 'line-height': '1',
+        });
+        btn.type = 'button';
+        btn.dataset.bdsAction = action;
+        btn.title = label;
+        btn.setAttribute('aria-label', label);
+        btn.textContent = icon;
+        btn.addEventListener('mousedown', event => event.preventDefault());
+        btn.addEventListener('mouseenter', () => styleElement(btn, { background: colors.hover }));
+        btn.addEventListener('mouseleave', () => styleElement(btn, { background: 'transparent' }));
+        header.appendChild(btn);
+        return btn;
+      }
+      control('reset', '↺', '恢复默认位置');
+      control('close', '×', '关闭').addEventListener('click', closeCallback);
+      const body = styleElement(document.createElement('div'), {
+        'overflow-y': 'auto', 'overscroll-behavior': 'contain', 'min-height': '0',
+        'scrollbar-width': 'thin', 'scrollbar-color': colors.border + ' transparent', padding: '14px 16px',
+      });
+      body.dataset.bdsBody = kind;
+      panel.append(header, body);
       if (hint) {
-        var footer = document.createElement('div');
+        const footer = styleElement(document.createElement('div'), {
+          padding: '9px 16px', 'border-top': '1px solid ' + colors.line, color: colors.textMuted,
+          'font-size': '11.5px', 'text-align': 'center', 'user-select': 'none', 'flex-shrink': '0',
+        });
         footer.textContent = hint;
-        footer.style.setProperty('margin-top', '10px', 'important');
-        footer.style.setProperty('padding-top', '8px', 'important');
-        footer.style.setProperty('border-top', '1px solid rgba(255,255,255,0.06)', 'important');
-        footer.style.setProperty('font-size', '11px', 'important');
-        footer.style.setProperty('color', this._theme.textMuted, 'important');
-        footer.style.setProperty('text-align', 'right', 'important');
-        footer.style.setProperty('user-select', 'none', 'important');
         panel.appendChild(footer);
       }
+      return { panel, header, body };
+    },
 
-      return { panel: panel, header: header, body: body };
+    _removePanel(panel) {
+      panel._bdsDetach?.();
+      document.removeEventListener('click', panel._bdsClickOutside, true);
+      panel.remove();
     },
 
     _setPanelItemBase(item) {
       item.style.setProperty('display', 'flex', 'important');
       item.style.setProperty('align-items', 'center', 'important');
       item.style.setProperty('padding', '8px 4px', 'important');
-      item.style.setProperty('border-bottom', '1px solid rgba(255,255,255,0.04)', 'important');
+      item.style.setProperty('border-bottom', '1px solid ' + colors.line, 'important');
       item.style.setProperty('border-radius', '6px', 'important');
       item.style.setProperty('transition', 'background-color 0.15s', 'important');
       item.addEventListener('mouseenter', function () {
-        item.style.setProperty('background-color', 'rgba(255,255,255,0.04)', 'important');
+        item.style.setProperty('background-color', colors.hover, 'important');
       });
       item.addEventListener('mouseleave', function () {
         item.style.setProperty('background-color', 'transparent', 'important');
@@ -1663,13 +1794,15 @@
       search.placeholder = placeholder;
       search.style.setProperty('width', '100%', 'important');
       search.style.setProperty('box-sizing', 'border-box', 'important');
-      search.style.setProperty('background', 'rgba(255,255,255,0.06)', 'important');
-      search.style.setProperty('border', '1px solid rgba(255,255,255,0.08)', 'important');
+      search.style.setProperty('background', colors.field, 'important');
+      search.style.setProperty('border', '1px solid ' + colors.border, 'important');
       search.style.setProperty('border-radius', '6px', 'important');
       search.style.setProperty('padding', '6px 10px', 'important');
-      search.style.setProperty('color', this._theme.textPrimary, 'important');
+      search.style.setProperty('color', colors.textPrimary, 'important');
       search.style.setProperty('font-size', '12.5px', 'important');
       search.style.setProperty('outline', 'none', 'important');
+      search.addEventListener('focus', () => search.style.setProperty('border-color', colors.accent, 'important'));
+      search.addEventListener('blur', () => search.style.setProperty('border-color', colors.border, 'important'));
       search.style.setProperty('margin-bottom', '8px', 'important');
       search.addEventListener('keydown', function (e) { e.stopPropagation(); });
       return search;
@@ -1686,12 +1819,14 @@
       for (var i = 0; i < nav.items.length; i++) {
         var item = nav.items[i].el;
         if (i === nav.index) {
-          item.style.setProperty('background-color', 'rgba(0, 161, 214, 0.18)', 'important');
+          // 键盘选中态不能覆盖清空确认等按钮的底色。
+          item.style.setProperty('outline', '2px solid ' + colors.accent, 'important');
+          item.style.setProperty('outline-offset', '1px', 'important');
           try {
             item.scrollIntoView({ block: 'nearest' });
           } catch (e) { /* ignore */ }
         } else {
-          item.style.setProperty('background-color', 'transparent', 'important');
+          item.style.removeProperty('outline');
         }
       }
     },
@@ -1743,6 +1878,7 @@
     // clickOutside 跟着面板实例走：注册前先确认面板还在 DOM 里，
     // 关闭时统一注销，避免监听器泄漏。
     _registerClickOutside(panel, closeFn) {
+      panel._bdsDetach = attachPanelPosition(panel);
       var clickOutside = function (e) {
         if (panel.contains(e.target)) return;
         if (e.target && e.target.getAttribute && e.target.getAttribute('data-bds-ignore-outside') === '1') return;
@@ -1786,8 +1922,8 @@
         const styles = {
           flex: '1', border: 'none', 'border-radius': '6px', 'font-size': '13px',
           padding: '6px 0', cursor: selected ? 'default' : 'pointer',
-          background: selected ? this._theme.accent : 'rgba(255,255,255,0.07)',
-          color: selected ? '#101010' : this._theme.textSecondary,
+          background: selected ? colors.accent : colors.surface,
+          color: selected ? colors.onAccent : colors.textSecondary,
         };
         for (const [key, val] of Object.entries(styles)) btn.style.setProperty(key, val, 'important');
         btn.onclick = () => {
@@ -1826,12 +1962,11 @@
       var pageSize = CONFIG.HISTORY_PANEL_LIMIT;
       var state = { query: initialQuery || '', page: 0, pages: 1 };
 
-      var shell = this._createPanelShell(title || '历史弹幕',
+      var shell = this._createPanelShell(view === 'allPins' ? 'pins' : 'history', title || '历史弹幕',
         function () { UI.hideHistoryPanel(); },
         '输入搜索 · ↑↓ 选择 · ←→ 翻页 · Enter 填入 · Esc 关闭');
       var panel = shell.panel;
       var body = shell.body;
-      panel.style.setProperty('max-height', 'min(560px, calc(100vh - 140px))', 'important');
 
       const pins = view === 'allPins';
       if (!pins) PinManager.load();
@@ -1851,7 +1986,7 @@
       pager.style.setProperty('gap', '8px', 'important');
       pager.style.setProperty('margin-top', '8px', 'important');
       pager.style.setProperty('font-size', '11.5px', 'important');
-      pager.style.setProperty('color', this._theme.textSecondary, 'important');
+      pager.style.setProperty('color', colors.textSecondary, 'important');
       pager.style.setProperty('user-select', 'none', 'important');
 
       var prevBtn = document.createElement('span');
@@ -1901,7 +2036,7 @@
         if (items.length === 0) {
           var emptyEl = document.createElement('div');
           emptyEl.textContent = (all.length ? '没有匹配的' : '暂无') + (pins ? '收藏' : '历史弹幕');
-          emptyEl.style.setProperty('color', UI._theme.textSecondary, 'important');
+          emptyEl.style.setProperty('color', colors.textSecondary, 'important');
           emptyEl.style.setProperty('text-align', 'center', 'important');
           emptyEl.style.setProperty('padding', '16px 0', 'important');
           listEl.appendChild(emptyEl);
@@ -1921,7 +2056,7 @@
 
               var num = document.createElement('span');
               num.textContent = rank + '. ';
-              num.style.setProperty('color', UI._theme.textMuted, 'important');
+              num.style.setProperty('color', colors.textMuted, 'important');
               num.style.setProperty('font-size', '11px', 'important');
               num.style.setProperty('flex-shrink', '0', 'important');
               num.style.setProperty('min-width', '28px', 'important');
@@ -1931,7 +2066,7 @@
               span.textContent = text;
               span.style.setProperty('cursor', 'pointer', 'important');
               span.style.setProperty('word-break', 'break-word', 'important');
-              span.style.setProperty('color', UI._theme.textPrimary, 'important');
+              span.style.setProperty('color', colors.textPrimary, 'important');
               span.style.setProperty('font-size', '13.5px', 'important');
               span.style.setProperty('line-height', '1.5', 'important');
               span.style.setProperty('flex', '1', 'important');
@@ -1941,7 +2076,7 @@
                 const source = document.createElement('small');
                 source.textContent = [entry.source, ...(entry.tags || [])].join(' · ');
                 source.style.setProperty('display', 'block', 'important');
-                source.style.setProperty('color', UI._theme.accent, 'important');
+                source.style.setProperty('color', colors.accent, 'important');
                 source.style.setProperty('font-size', '11px', 'important');
                 span.appendChild(source);
               }
@@ -1949,7 +2084,7 @@
                 var timeEl = document.createElement('span');
                 timeEl.textContent = formatTimeAgo(entry.ts);
                 timeEl.title = formatFullTime(entry.ts);
-                timeEl.style.setProperty('color', UI._theme.textMuted, 'important');
+                timeEl.style.setProperty('color', colors.textMuted, 'important');
                 timeEl.style.setProperty('font-size', '10.5px', 'important');
                 timeEl.style.setProperty('flex-shrink', '0', 'important');
                 timeEl.style.setProperty('margin-left', '6px', 'important');
@@ -1965,7 +2100,7 @@
               star.style.setProperty('cursor', 'pointer', 'important');
               star.style.setProperty('padding', '0 6px', 'important');
               star.style.setProperty('flex-shrink', '0', 'important');
-              star.style.setProperty('color', isPinned ? UI._theme.starGold : UI._theme.textMuted, 'important');
+              star.style.setProperty('color', isPinned ? colors.starGold : colors.textMuted, 'important');
               star.style.setProperty('transition', 'color 0.2s, transform 0.15s', 'important');
               star.style.setProperty('user-select', 'none', 'important');
               star.addEventListener('mouseenter', function () {
@@ -1978,7 +2113,7 @@
                 e.stopPropagation();
                 var res = PinManager.togglePin(text);
                 star.textContent = res.pinned ? '★' : '☆';
-                star.style.setProperty('color', res.pinned ? UI._theme.starGold : UI._theme.textMuted, 'important');
+                star.style.setProperty('color', res.pinned ? colors.starGold : colors.textMuted, 'important');
                 if (view === 'allHistory') render();
                 if (res.reason) UI.showToast(res.reason);
                 else if (res.pinned) {
@@ -2059,12 +2194,9 @@
       var panel = this._panelEl;
       this._nav = null;
       if (!panel) return;
-      if (panel._bdsClickOutside) {
-        document.removeEventListener('click', panel._bdsClickOutside, true);
-      }
       var restore = panel._restoreFocus;
       var shouldRestore = restore && (document.activeElement === document.body || panel.contains(document.activeElement));
-      panel.remove();
+      this._removePanel(panel);
       this._panelEl = null;
       if (shouldRestore && typeof restore.focus === 'function') {
         try {
@@ -2084,7 +2216,7 @@
       var editorInputEl = null;
       var textEditorInputEl = null;
 
-      var shell = this._createPanelShell('收藏列表',
+      var shell = this._createPanelShell('pins', '收藏列表',
         function () { UI.hidePinsPanel(); },
         '搜索/标签筛选 · ↑↓ 选择 · ←→ 切换标签 · Enter 填入 · Esc 关闭');
       var panel = shell.panel;
@@ -2107,7 +2239,7 @@
       var countEl = document.createElement('div');
       countEl.style.setProperty('margin-top', '8px', 'important');
       countEl.style.setProperty('font-size', '11.5px', 'important');
-      countEl.style.setProperty('color', this._theme.textMuted, 'important');
+      countEl.style.setProperty('color', colors.textMuted, 'important');
       countEl.style.setProperty('text-align', 'right', 'important');
       body.appendChild(countEl);
 
@@ -2135,8 +2267,8 @@
         chip.style.setProperty('cursor', 'pointer', 'important');
         chip.style.setProperty('user-select', 'none', 'important');
         chip.style.setProperty('white-space', 'nowrap', 'important');
-        chip.style.setProperty('background', selected ? 'rgba(0,161,214,0.85)' : 'rgba(255,255,255,0.08)', 'important');
-        chip.style.setProperty('color', selected ? '#101010' : UI._theme.textSecondary, 'important');
+        chip.style.setProperty('background', selected ? colors.accent : colors.surface, 'important');
+        chip.style.setProperty('color', selected ? colors.onAccent : colors.textSecondary, 'important');
         var text = document.createElement('span');
         text.textContent = label;
         text.addEventListener('click', function (e) {
@@ -2156,10 +2288,10 @@
         inp.style.setProperty('width', '110px', 'important');
         inp.style.setProperty('box-sizing', 'border-box', 'important');
         inp.style.setProperty('padding', '2px 6px', 'important');
-        inp.style.setProperty('border', '1px solid rgba(0,161,214,0.5)', 'important');
+        inp.style.setProperty('border', '1px solid ' + colors.border, 'important');
         inp.style.setProperty('border-radius', '5px', 'important');
-        inp.style.setProperty('background', 'rgba(0,0,0,0.35)', 'important');
-        inp.style.setProperty('color', UI._theme.textPrimary, 'important');
+        inp.style.setProperty('background', colors.field, 'important');
+        inp.style.setProperty('color', colors.textPrimary, 'important');
         inp.style.setProperty('font-size', '11.5px', 'important');
         inp.style.setProperty('outline', 'none', 'important');
         return inp;
@@ -2206,7 +2338,7 @@
 
       function startRename(chip, oldTag) {
         chip.textContent = '';
-        chip.style.setProperty('background', 'rgba(255,255,255,0.08)', 'important');
+        chip.style.setProperty('background', colors.surface, 'important');
         var inp = inlineInput('新标签名');
         inp.value = oldTag;
         inp.maxLength = CONFIG.MAX_TAG_LENGTH;
@@ -2292,12 +2424,12 @@
         box.style.setProperty('margin', '4px 0 0 38px', 'important');
         box.style.setProperty('padding', '6px 8px', 'important');
         box.style.setProperty('border-radius', '6px', 'important');
-        box.style.setProperty('background', 'rgba(0,0,0,0.22)', 'important');
-        box.style.setProperty('border', '1px solid rgba(255,255,255,0.08)', 'important');
+        box.style.setProperty('background', colors.field, 'important');
+        box.style.setProperty('border', '1px solid ' + colors.border, 'important');
 
         var title = document.createElement('div');
         title.style.setProperty('font-size', '10.5px', 'important');
-        title.style.setProperty('color', UI._theme.textMuted, 'important');
+        title.style.setProperty('color', colors.textMuted, 'important');
         if (entry.tags.length >= CONFIG.MAX_TAGS_PER_PIN) {
           title.textContent = '已达到 ' + CONFIG.MAX_TAGS_PER_PIN + ' 个标签上限，移除一个后可继续添加。';
           box.appendChild(title);
@@ -2319,7 +2451,7 @@
           var none = document.createElement('span');
           none.textContent = '还没有其他标签，输入新标签即可创建。';
           none.style.setProperty('font-size', '10.5px', 'important');
-          none.style.setProperty('color', UI._theme.textSecondary, 'important');
+          none.style.setProperty('color', colors.textSecondary, 'important');
           wrap.appendChild(none);
         } else {
           for (var j = 0; j < avail.length; j++) {
@@ -2330,8 +2462,8 @@
               chip.style.setProperty('border-radius', '8px', 'important');
               chip.style.setProperty('font-size', '10.5px', 'important');
               chip.style.setProperty('cursor', 'pointer', 'important');
-              chip.style.setProperty('border', '1px dashed rgba(0,161,214,0.45)', 'important');
-              chip.style.setProperty('color', UI._theme.accent, 'important');
+              chip.style.setProperty('border', '1px dashed ' + colors.accent, 'important');
+              chip.style.setProperty('color', colors.accent, 'important');
               chip.addEventListener('click', function (e) {
                 e.stopPropagation();
                 addTagFromEditor(entry, tag);
@@ -2368,7 +2500,7 @@
         done.textContent = '完成';
         done.style.setProperty('cursor', 'pointer', 'important');
         done.style.setProperty('font-size', '11px', 'important');
-        done.style.setProperty('color', UI._theme.accent, 'important');
+        done.style.setProperty('color', colors.accent, 'important');
         done.style.setProperty('padding', '2px 6px', 'important');
         done.addEventListener('click', function (e) {
           e.stopPropagation();
@@ -2452,14 +2584,14 @@
         if (pins.length === 0) {
           var emptyEl = document.createElement('div');
           emptyEl.textContent = '暂无收藏';
-          emptyEl.style.setProperty('color', UI._theme.textSecondary, 'important');
+          emptyEl.style.setProperty('color', colors.textSecondary, 'important');
           emptyEl.style.setProperty('text-align', 'center', 'important');
           emptyEl.style.setProperty('padding', '16px 0', 'important');
           listEl.appendChild(emptyEl);
         } else if (entries.length === 0) {
           var noMatchEl = document.createElement('div');
           noMatchEl.textContent = '没有匹配的收藏';
-          noMatchEl.style.setProperty('color', UI._theme.textSecondary, 'important');
+          noMatchEl.style.setProperty('color', colors.textSecondary, 'important');
           noMatchEl.style.setProperty('text-align', 'center', 'important');
           noMatchEl.style.setProperty('padding', '16px 0', 'important');
           listEl.appendChild(noMatchEl);
@@ -2490,8 +2622,8 @@
               badge.style.setProperty('margin-right', '8px', 'important');
               badge.style.setProperty('font-size', '11px', 'important');
               badge.style.setProperty('font-weight', '600', 'important');
-              badge.style.setProperty('color', UI._theme.accent, 'important');
-              badge.style.setProperty('background', 'rgba(0,161,214,0.12)', 'important');
+              badge.style.setProperty('color', colors.accent, 'important');
+              badge.style.setProperty('background', colors.selected, 'important');
               badge.style.setProperty('border-radius', '4px', 'important');
               badge.style.setProperty('padding', '2px 8px', 'important');
               badge.style.setProperty('min-width', '30px', 'important');
@@ -2505,7 +2637,7 @@
                 span.textContent = entry.text;
                 span.style.setProperty('cursor', 'pointer', 'important');
                 span.style.setProperty('word-break', 'break-word', 'important');
-                span.style.setProperty('color', UI._theme.textPrimary, 'important');
+                span.style.setProperty('color', colors.textPrimary, 'important');
                 span.style.setProperty('font-size', '13.5px', 'important');
                 span.style.setProperty('line-height', '1.5', 'important');
                 span.style.setProperty('flex', '1', 'important');
@@ -2525,23 +2657,23 @@
                 btn.title = title;
                 btn.style.setProperty('cursor', 'pointer', 'important');
                 btn.style.setProperty('font-size', '11px', 'important');
-                btn.style.setProperty('color', UI._theme.textSecondary, 'important');
+                btn.style.setProperty('color', colors.textSecondary, 'important');
                 btn.style.setProperty('width', '24px', 'important');
                 btn.style.setProperty('height', '24px', 'important');
                 btn.style.setProperty('display', 'inline-flex', 'important');
                 btn.style.setProperty('align-items', 'center', 'important');
                 btn.style.setProperty('justify-content', 'center', 'important');
                 btn.style.setProperty('border-radius', '5px', 'important');
-                btn.style.setProperty('background', 'rgba(255,255,255,0.06)', 'important');
+                btn.style.setProperty('background', colors.surface, 'important');
                 btn.style.setProperty('user-select', 'none', 'important');
                 btn.style.setProperty('transition', 'background 0.15s', 'important');
                 btn.addEventListener('mouseenter', function () {
-                  btn.style.setProperty('background', 'rgba(255,255,255,0.15)', 'important');
-                  btn.style.setProperty('color', '#e0e0e0', 'important');
+                  btn.style.setProperty('background', colors.hover, 'important');
+                  btn.style.setProperty('color', colors.textPrimary, 'important');
                 });
                 btn.addEventListener('mouseleave', function () {
-                  btn.style.setProperty('background', 'rgba(255,255,255,0.06)', 'important');
-                  btn.style.setProperty('color', UI._theme.textSecondary, 'important');
+                  btn.style.setProperty('background', colors.surface, 'important');
+                  btn.style.setProperty('color', colors.textSecondary, 'important');
                 });
                 return btn;
               }
@@ -2608,9 +2740,9 @@
                   pill.style.setProperty('padding', '1px 6px', 'important');
                   pill.style.setProperty('border-radius', '8px', 'important');
                   pill.style.setProperty('font-size', '10.5px', 'important');
-                  pill.style.setProperty('background', 'rgba(0,161,214,0.12)', 'important');
-                  pill.style.setProperty('border', '1px solid rgba(0,161,214,0.25)', 'important');
-                  pill.style.setProperty('color', UI._theme.accent, 'important');
+                  pill.style.setProperty('background', colors.selected, 'important');
+                  pill.style.setProperty('border', '1px solid ' + colors.border, 'important');
+                  pill.style.setProperty('color', colors.accent, 'important');
 
                   var label = document.createElement('span');
                   label.textContent = tag;
@@ -2646,9 +2778,9 @@
                 addTag.title = '给这条收藏添加标签（可从已有标签中选择）';
                 addTag.style.setProperty('cursor', 'pointer', 'important');
                 addTag.style.setProperty('font-size', '10.5px', 'important');
-                addTag.style.setProperty('color', UI._theme.textMuted, 'important');
+                addTag.style.setProperty('color', colors.textMuted, 'important');
                 addTag.style.setProperty('padding', '1px 6px', 'important');
-                addTag.style.setProperty('border', '1px dashed rgba(255,255,255,0.2)', 'important');
+                addTag.style.setProperty('border', '1px dashed ' + colors.accent, 'important');
                 addTag.style.setProperty('border-radius', '8px', 'important');
                 addTag.addEventListener('click', function (e) {
                   e.stopPropagation();
@@ -2662,7 +2794,7 @@
               transfer.style.setProperty('width', 'auto', 'important');
               transfer.style.setProperty('padding', '0 8px', 'important');
               transfer.style.setProperty('margin-left', 'auto', 'important');
-              transfer.style.setProperty('color', UI._theme.accent, 'important');
+              transfer.style.setProperty('color', colors.accent, 'important');
               transfer.addEventListener('click', function (e) {
                 e.stopPropagation();
                 try {
@@ -2740,12 +2872,9 @@
       var panel = this._pinsPanelEl;
       this._nav = null;
       if (!panel) return;
-      if (panel._bdsClickOutside) {
-        document.removeEventListener('click', panel._bdsClickOutside, true);
-      }
       var restore = panel._restoreFocus;
       var shouldRestore = restore && (document.activeElement === document.body || panel.contains(document.activeElement));
-      panel.remove();
+      this._removePanel(panel);
       this._pinsPanelEl = null;
       if (shouldRestore && typeof restore.focus === 'function') {
         try {
@@ -2758,7 +2887,7 @@
 
     showHelpPanel() {
       this.hideAllPanels();
-      var shell = this._createPanelShell('命令帮助', function () { UI.hideHelpPanel(); }, 'Esc 关闭');
+      var shell = this._createPanelShell('help', '命令帮助', function () { UI.hideHelpPanel(); }, 'Esc 关闭');
       var body = shell.body;
       var rows = [
         ['/his', '查看历史（支持搜索、翻页）'],
@@ -2789,18 +2918,18 @@
         row.style.setProperty('display', 'flex', 'important');
         row.style.setProperty('gap', '14px', 'important');
         row.style.setProperty('padding', '6px 2px', 'important');
-        row.style.setProperty('border-bottom', '1px solid rgba(255,255,255,0.04)', 'important');
+        row.style.setProperty('border-bottom', '1px solid ' + colors.line, 'important');
 
         var cmd = document.createElement('span');
         cmd.textContent = rows[i][0];
         cmd.style.setProperty('flex-shrink', '0', 'important');
         cmd.style.setProperty('min-width', '96px', 'important');
-        cmd.style.setProperty('color', this._theme.accent, 'important');
+        cmd.style.setProperty('color', colors.accent, 'important');
         cmd.style.setProperty('font-size', '12.5px', 'important');
 
         var desc = document.createElement('span');
         desc.textContent = rows[i][1];
-        desc.style.setProperty('color', this._theme.textSecondary, 'important');
+        desc.style.setProperty('color', colors.textSecondary, 'important');
         desc.style.setProperty('font-size', '12.5px', 'important');
 
         row.appendChild(cmd);
@@ -2817,18 +2946,16 @@
       var panel = this._helpPanelEl;
       this._nav = null;
       if (!panel) return;
-      if (panel._bdsClickOutside) {
-        document.removeEventListener('click', panel._bdsClickOutside, true);
-      }
-      panel.remove();
+      this._removePanel(panel);
       this._helpPanelEl = null;
     },
 
     _settingsPanelEl: null,
 
     showSettingsPanel(input) {
+      const previousScroll = this._settingsPanelEl?.querySelector('[data-bds-body]').scrollTop || 0;
       this.hideAllPanels();
-      var shell = this._createPanelShell('设置', function () { UI.hideSettingsPanel(); },
+      var shell = this._createPanelShell('settings', '设置', function () { UI.hideSettingsPanel(); },
         '↑↓ 选择 · Enter 执行 · Esc 关闭');
       var body = shell.body;
       var navItems = [];
@@ -2846,12 +2973,12 @@
           var label = document.createElement('div');
           label.textContent = def.label;
           label.style.setProperty('font-size', '13.5px', 'important');
-          label.style.setProperty('color', UI._theme.textPrimary, 'important');
+          label.style.setProperty('color', colors.textPrimary, 'important');
 
           var desc = document.createElement('div');
           desc.textContent = def.desc;
           desc.style.setProperty('font-size', '11.5px', 'important');
-          desc.style.setProperty('color', UI._theme.textMuted, 'important');
+          desc.style.setProperty('color', colors.textMuted, 'important');
           desc.style.setProperty('margin-top', '2px', 'important');
           desc.style.setProperty('line-height', '1.4', 'important');
 
@@ -2879,9 +3006,9 @@
               btn.style.setProperty('align-items', 'center', 'important');
               btn.style.setProperty('justify-content', 'center', 'important');
               btn.style.setProperty('border-radius', '5px', 'important');
-              btn.style.setProperty('background', 'rgba(255,255,255,0.08)', 'important');
+              btn.style.setProperty('background', colors.surface, 'important');
               btn.style.setProperty('font-size', '13px', 'important');
-              btn.style.setProperty('color', UI._theme.textPrimary, 'important');
+              btn.style.setProperty('color', colors.textPrimary, 'important');
               btn.style.setProperty('user-select', 'none', 'important');
               return btn;
             }
@@ -2896,12 +3023,12 @@
             valueEl.setAttribute('aria-label', def.label);
             valueEl.style.setProperty('width', '62px', 'important');
             valueEl.style.setProperty('background', 'transparent', 'important');
-            valueEl.style.setProperty('border', '1px solid #555', 'important');
+            valueEl.style.setProperty('border', '1px solid ' + colors.border, 'important');
             valueEl.style.setProperty('min-width', '34px', 'important');
             valueEl.style.setProperty('text-align', 'center', 'important');
             valueEl.style.setProperty('font-size', '13px', 'important');
             valueEl.style.setProperty('font-weight', '600', 'important');
-            valueEl.style.setProperty('color', UI._theme.accent, 'important');
+            valueEl.style.setProperty('color', colors.accent, 'important');
             var plusBtn = makeStepBtn('+');
 
             var adjust = function (delta) {
@@ -2949,21 +3076,22 @@
             optsWrap.style.setProperty('gap', '4px', 'important');
             optsWrap.style.setProperty('flex-shrink', '0', 'important');
             optsWrap.style.setProperty('margin-left', '10px', 'important');
-            optsWrap.style.setProperty('max-width', '170px', 'important');
+            optsWrap.style.setProperty('max-width', 'min(52%, 225px)', 'important');
 
             for (var oi = 0; oi < def.options.length; oi++) {
               (function (opt) {
                 var on = Settings.get(def.key) === opt.value;
                 var btn = document.createElement('span');
                 btn.textContent = opt.label;
+                btn.dataset.bdsOption = def.key + '-' + opt.value;
                 btn.style.setProperty('cursor', 'pointer', 'important');
                 btn.style.setProperty('padding', '3px 8px', 'important');
                 btn.style.setProperty('border-radius', '10px', 'important');
                 btn.style.setProperty('font-size', '11.5px', 'important');
                 btn.style.setProperty('user-select', 'none', 'important');
                 btn.style.setProperty('white-space', 'nowrap', 'important');
-                btn.style.setProperty('color', on ? '#0b0b0b' : UI._theme.textSecondary, 'important');
-                btn.style.setProperty('background', on ? UI._theme.accent : 'rgba(255,255,255,0.08)', 'important');
+                btn.style.setProperty('color', on ? colors.onAccent : colors.textSecondary, 'important');
+                btn.style.setProperty('background', on ? colors.accent : colors.surface, 'important');
                 btn.addEventListener('click', function (e) {
                   e.stopPropagation();
                   Settings.set(def.key, opt.value);
@@ -2986,8 +3114,8 @@
             stateEl.style.setProperty('padding', '2px 10px', 'important');
             stateEl.style.setProperty('border-radius', '10px', 'important');
             stateEl.style.setProperty('font-size', '12px', 'important');
-            stateEl.style.setProperty('color', on ? '#0b0b0b' : UI._theme.textSecondary, 'important');
-            stateEl.style.setProperty('background', on ? UI._theme.accent : 'rgba(255,255,255,0.08)', 'important');
+            stateEl.style.setProperty('color', on ? colors.onAccent : colors.textSecondary, 'important');
+            stateEl.style.setProperty('background', on ? colors.accent : colors.surface, 'important');
             row.appendChild(stateEl);
 
             apply = function () {
@@ -3007,10 +3135,10 @@
       dataTitle.textContent = '数据';
       dataTitle.style.setProperty('margin-top', '12px', 'important');
       dataTitle.style.setProperty('padding-top', '10px', 'important');
-      dataTitle.style.setProperty('border-top', '1px solid rgba(255,255,255,0.06)', 'important');
+      dataTitle.style.setProperty('border-top', '1px solid ' + colors.line, 'important');
       dataTitle.style.setProperty('font-size', '11px', 'important');
       dataTitle.style.setProperty('letter-spacing', '0.5px', 'important');
-      dataTitle.style.setProperty('color', UI._theme.textMuted, 'important');
+      dataTitle.style.setProperty('color', colors.textMuted, 'important');
       body.appendChild(dataTitle);
 
       var dataRow = document.createElement('div');
@@ -3031,7 +3159,7 @@
 
       function showDataStatus(res) {
         dataStatus.textContent = res.message;
-        dataStatus.style.setProperty('color', res.ok ? UI._theme.accent : '#ff7b7b', 'important');
+        dataStatus.style.setProperty('color', res.ok ? colors.accent : colors.danger, 'important');
         dataStatus.style.setProperty('display', 'block', 'important');
       }
 
@@ -3041,9 +3169,9 @@
         btn.style.setProperty('flex', '1', 'important');
         btn.style.setProperty('padding', '8px 10px', 'important');
         btn.style.setProperty('border-radius', '6px', 'important');
-        btn.style.setProperty('border', '1px solid rgba(0,161,214,0.35)', 'important');
-        btn.style.setProperty('background', 'rgba(0,161,214,0.12)', 'important');
-        btn.style.setProperty('color', UI._theme.accent, 'important');
+        btn.style.setProperty('border', '1px solid ' + colors.border, 'important');
+        btn.style.setProperty('background', colors.selected, 'important');
+        btn.style.setProperty('color', colors.accent, 'important');
         btn.style.setProperty('font-size', '12.5px', 'important');
         btn.style.setProperty('text-align', 'center', 'important');
         btn.style.setProperty('cursor', 'pointer', 'important');
@@ -3081,16 +3209,14 @@
       document.body.appendChild(shell.panel);
       this._settingsPanelEl = shell.panel;
       this._registerClickOutside(shell.panel, function () { UI.hideSettingsPanel(); });
+      body.scrollTop = previousScroll;
     },
 
     hideSettingsPanel() {
       var panel = this._settingsPanelEl;
       this._nav = null;
       if (!panel) return;
-      if (panel._bdsClickOutside) {
-        document.removeEventListener('click', panel._bdsClickOutside, true);
-      }
-      panel.remove();
+      this._removePanel(panel);
       this._settingsPanelEl = null;
     },
 
@@ -3101,7 +3227,7 @@
       this.hideAllPanels();
       var self = this;
       var total = HistoryManager.length;
-      var shell = this._createPanelShell('清空历史', function () {
+      var shell = this._createPanelShell('clear', '清空历史', function () {
         UI.hideClearConfirmPanel();
       }, 'Esc 取消');
 
@@ -3109,7 +3235,7 @@
       var msg = document.createElement('div');
       msg.textContent = '将删除本房间全部 ' + total + ' 条历史弹幕，此操作不可撤销。';
       msg.style.setProperty('font-size', '13px', 'important');
-      msg.style.setProperty('color', this._theme.textSecondary, 'important');
+      msg.style.setProperty('color', colors.textSecondary, 'important');
       msg.style.setProperty('line-height', '1.5', 'important');
 
       var row = document.createElement('div');
@@ -3130,8 +3256,8 @@
           btn.style.setProperty('background', '#b83a3a', 'important');
           btn.style.setProperty('color', '#fff', 'important');
         } else {
-          btn.style.setProperty('background', 'rgba(255,255,255,0.08)', 'important');
-          btn.style.setProperty('color', this._theme.textSecondary, 'important');
+          btn.style.setProperty('background', colors.surface, 'important');
+          btn.style.setProperty('color', colors.textSecondary, 'important');
         }
         return btn;
       }
@@ -3172,10 +3298,7 @@
       var panel = this._clearPanelEl;
       this._nav = null;
       if (!panel) return;
-      if (panel._bdsClickOutside) {
-        document.removeEventListener('click', panel._bdsClickOutside, true);
-      }
-      panel.remove();
+      this._removePanel(panel);
       this._clearPanelEl = null;
       var restore = panel._restoreFocus;
       try {
@@ -3278,17 +3401,18 @@
     _ensureEl() {
       if (this._el) return this._el;
       var el = document.createElement('div');
+      applyTheme(el);
       el.setAttribute('data-bds-suggest', '1');
       el.style.setProperty('position', 'fixed', 'important');
       el.style.setProperty('display', 'none', 'important');
       el.style.setProperty('z-index', '2147483645', 'important');
-      el.style.setProperty('min-width', '200px', 'important');
+      el.style.setProperty('box-sizing', 'border-box', 'important');
       el.style.setProperty('max-width', '460px', 'important');
       el.style.setProperty('padding', '4px', 'important');
       el.style.setProperty('border-radius', '8px', 'important');
-      el.style.setProperty('border', '1px solid rgba(0,161,214,0.35)', 'important');
-      el.style.setProperty('background', 'rgba(24,24,26,0.98)', 'important');
-      el.style.setProperty('box-shadow', '0 6px 24px rgba(0,0,0,0.45)', 'important');
+      el.style.setProperty('border', '1px solid ' + colors.border, 'important');
+      el.style.setProperty('background', colors.panelBg, 'important');
+      el.style.setProperty('box-shadow', colors.shadow, 'important');
       el.style.setProperty('font-family', 'inherit', 'important');
       el.style.setProperty('overflow', 'hidden', 'important');
       // 点击候选时不要把焦点从输入框抢走
@@ -3366,7 +3490,7 @@
           row.style.setProperty('border-radius', '5px', 'important');
           row.style.setProperty('cursor', 'pointer', 'important');
           row.style.setProperty('font-size', '13px', 'important');
-          row.style.setProperty('color', UI._theme.textPrimary, 'important');
+          row.style.setProperty('color', colors.textPrimary, 'important');
           // 候选行会被 ellipsis 截断，悬停时用原生 title 显示完整弹幕
           row.title = item.text;
 
@@ -3387,7 +3511,7 @@
           badge.style.setProperty('text-overflow', 'ellipsis', 'important');
           badge.style.setProperty('white-space', 'nowrap', 'important');
           badge.style.setProperty('font-size', '10.5px', 'important');
-          badge.style.setProperty('color', UI._theme.textMuted, 'important');
+          badge.style.setProperty('color', colors.textMuted, 'important');
 
           row.appendChild(text);
           row.appendChild(badge);
@@ -3411,7 +3535,7 @@
       for (var i = 0; i < rows.length; i++) {
         rows[i].style.setProperty(
           'background',
-          i === this._index ? 'rgba(0,161,214,0.18)' : 'transparent',
+          i === this._index ? colors.selected : 'transparent',
           'important'
         );
       }
@@ -3423,15 +3547,18 @@
       if (!el || !input) return;
       var rect = input.getBoundingClientRect ? input.getBoundingClientRect() : null;
       if (!rect) return;
-      var width = Math.max(220, Math.min(rect.width || 320, 460));
+      var width = Math.min(window.innerWidth - 16, Math.max(220, Math.min(rect.width || 320, 460)));
       el.style.setProperty('width', width + 'px', 'important');
       var vw = window.innerWidth || 1024;
       var left = Math.max(8, Math.min(rect.left, vw - width - 8));
       el.style.setProperty('left', left + 'px', 'important');
-      var height = el.offsetHeight || (this._items.length * 30 + 8);
-      var top = rect.top - height - 6;
       el.style.setProperty('display', 'block', 'important');
-      if (top < 8) top = rect.bottom + 6;
+      const above = rect.top - 14;
+      const below = window.innerHeight - rect.bottom - 14;
+      el.style.setProperty('max-height', Math.max(36, above, below) + 'px', 'important');
+      el.style.setProperty('overflow-y', 'auto', 'important');
+      const height = el.offsetHeight;
+      const top = Math.max(8, above >= height || above > below ? rect.top - height - 6 : rect.bottom + 6);
       el.style.setProperty('top', top + 'px', 'important');
     },
 
@@ -3876,7 +4003,7 @@
         pinsPanel._bdsFlipTag(e.key === 'ArrowRight' ? 1 : -1);
         return;
       }
-      if (e.key === 'Enter' && activeEl?.hasAttribute('data-bds-scope')) {
+      if (e.key === 'Enter' && activeEl?.matches('[data-bds-scope], [data-bds-action]')) {
         e.preventDefault();
         e.stopImmediatePropagation();
         activeEl.click();
@@ -4211,6 +4338,9 @@
     try {
       console.log(LOG_PREFIX, 'main() 开始，readyState=' + document.readyState);
       Settings.load();
+      systemDark?.addEventListener?.('change', () => {
+        if (Settings.get('theme') === 'auto') refreshTheme();
+      });
       HistoryManager.load();
       PinManager.load();
       GlobalPins.load();

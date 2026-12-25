@@ -40,6 +40,14 @@ unsafeWindow.XMLHttpRequest = class extends EventTarget {
   }
 };
 const originalFetch = unsafeWindow.fetch;
+const colorScheme = new EventTarget();
+colorScheme.matches = false;
+const originalMatchMedia = window.matchMedia.bind(window);
+window.matchMedia = query => query === '(prefers-color-scheme: dark)' ? colorScheme : originalMatchMedia(query);
+function setSystemDark(dark) {
+  colorScheme.matches = dark;
+  colorScheme.dispatchEvent(new Event('change'));
+}
 </script>
 <script src="/shell.js"></script>
 <script>
@@ -199,6 +207,10 @@ async function run() {
   check(HistoryManager._history.map(item => item.text).join() === '第一次,第二次', '乱序响应保持提交顺序');
   sendXHR('失败原文', true).reply({ code: 0, message: 'f' });
   check(!saved('失败原文') && latest().innerText.includes('疑似全站屏蔽'), '点击发送 f 反馈');
+  const lightNotice = getComputedStyle(latest()).backgroundColor;
+  setSystemDark(true);
+  check(getComputedStyle(latest()).backgroundColor !== lightNotice, '已显示的失败卡片可实时换色');
+  setSystemDark(false);
   input.value = '新草稿';
   latest().querySelector('button').click();
   check(input.value === '新草稿', '恢复不覆盖新草稿');
@@ -312,6 +324,7 @@ async function run() {
   await wait(1600);
   check(!notice.isConnected && !latest(), '淡出结束移除提示');
   await testRoomData();
+  testAppearance();
   out.textContent += 'PASS';
 }
 
@@ -401,7 +414,7 @@ async function testRoomData() {
   check(!submit('/export all'), '全量导出命令不发送');
   const full = JSON.parse(await download.text());
   URL.createObjectURL = create;
-  check(full.version === '1.1.0' && full.scope === 'all' && full.rooms.length === 4 &&
+  check(full.version === '1.2.0' && full.scope === 'all' && full.rooms.length === 4 &&
     full.globalPins.length === 2 && full.settings.historyLimit === 50, '全量文件涵盖房间、全局收藏、设置');
   check(full.rooms.find(r => r.roomId === '333').history.length === 113 &&
     !JSON.stringify(full).includes('非法房间') && !JSON.stringify(full).includes('无关数据'), '包含旧版全部历史且不导出无关键');
@@ -494,6 +507,116 @@ async function testRoomData() {
   HTMLInputElement.prototype.click = click;
   window.confirm = confirm;
 }
+function testAppearance() {
+  const { Settings, HistoryManager, InlineSuggest, buildFullExport } = window.__BDS__;
+  const panel = () => document.querySelector('[data-bds-panel]');
+  const header = () => panel().querySelector('[data-bds-handle]');
+  const rect = () => panel().getBoundingClientRect();
+  const clickTheme = mode => panel().querySelector('[data-bds-option="theme-' + mode + '"]').click();
+  const inside = () => rect().top >= 9 && rect().left >= 9 &&
+    rect().bottom <= innerHeight - 9 && rect().right <= innerWidth - 9;
+  const pointer = (el, type, x, y) => el.dispatchEvent(new PointerEvent(type, {
+    clientX: x, clientY: y, bubbles: true, pointerId: 71, button: 0, cancelable: true,
+  }));
+  function drag(x, y, end = 'pointerup') {
+    pointer(header(), 'pointerdown', rect().left + 14, rect().top + 10);
+    pointer(window, 'pointermove', x + 14, y + 10);
+    pointer(window, end, x + 14, y + 10);
+  }
+  submit('/settings');
+  check(Settings.get('theme') === 'auto' && panel().dataset.bdsTheme === 'light', '无旧版主题设置时跟随系统');
+  const light = getComputedStyle(panel()).backgroundColor;
+  const same = panel();
+  setSystemDark(true);
+  check(same === panel() && getComputedStyle(panel()).backgroundColor !== light, '系统切换时无须重建打开的面板');
+  clickTheme('light');
+  check(read('settings').theme === 'light' && getComputedStyle(panel()).backgroundColor === light, '手动切换浅色并持久化');
+  clickTheme('dark');
+  setSystemDark(false);
+  check(panel().dataset.bdsTheme === 'dark' && buildFullExport().settings.theme === 'dark', '手动主题不随系统变化且随设置备份');
+  const body = panel().querySelector('[data-bds-body]');
+  const top = header().getBoundingClientRect().top;
+  body.scrollTop = body.scrollHeight;
+  check(body.scrollTop > 0 && header().getBoundingClientRect().top === top, '滚动设置内容时标题栏固定');
+  clickTheme('auto');
+  check(panel().dataset.bdsTheme === 'light' && panel().querySelector('[data-bds-body]').scrollTop > 0,
+    '恢复自动主题时保留设置面板滚动位置');
+  drag(40, 15);
+  check(Math.abs(rect().left - 40) < 2 && inside(), '标题栏拖动定位');
+  key('Escape');
+  submit('/settings');
+  check(Math.abs(rect().left - 40) < 2, '重新打开面板恢复位置');
+  drag(96, 19, 'pointercancel');
+  check(Math.abs(rect().left - 40) < 2, '中断拖动还原起点');
+  key('Escape');
+  room(666);
+  submit('/settings');
+  check(Math.abs(rect().left - 40) < 2, '跨房间记忆位置');
+  panel().querySelector('[data-bds-action="reset"]').click();
+  check(Math.abs(rect().left + rect().width / 2 - document.documentElement.clientWidth / 2) < 2, '复位按钮返回默认位置');
+  panel().querySelector('[data-bds-action="close"]').click();
+  check(!panel(), '标题栏关闭按钮');
+  HistoryManager.save('主题切换测试');
+  Settings.set('inlineSuggest', 'history');
+  input.focus();
+  input.value = '主题';
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  const suggest = document.querySelector('[data-bds-suggest]');
+  check(InlineSuggest.isVisible() && suggest.dataset.bdsTheme === 'light', '候选浮层沿用当前主题');
+  setSystemDark(true);
+  check(suggest.dataset.bdsTheme === 'dark' && document.activeElement === input, '候选浮层随系统切换，输入框焦点不变');
+  for (const cmd of ['/his', '/pins', '/help', '/clear']) {
+    submit(cmd);
+    check(inside() && panel().dataset.bdsTheme === 'dark', cmd + ' 独立面板在视口内');
+    drag(9999, 9999);
+    check(inside() && Math.abs(rect().right - document.documentElement.clientWidth + 10) < 2, cmd + ' 限制拖出右下边界');
+    drag(-9999, -9999);
+    check(inside() && Math.abs(rect().top - 10) < 2 && Math.abs(rect().left - 10) < 2, cmd + ' 限制拖出左上边界');
+    header().dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    check(rect().left > 10 && inside(), cmd + ' 双击标题栏复位');
+    key('Escape');
+  }
+  submit('/his');
+  drag(53, 24);
+  key('Escape');
+  submit('/pins');
+  check(Math.abs(rect().left - 53) > 2, '收藏与历史的位置互相独立');
+  key('Escape');
+  submit('/his all');
+  check(Math.abs(rect().left - 53) < 2, '跨房间历史沿用历史面板位置');
+  check(!JSON.stringify(buildFullExport()).includes('position_history'), '屏幕位置不迁移到其他设备');
+  key('Escape');
+  setSystemDark(false);
+  submit('/clear');
+  const clear = [...panel().querySelectorAll('span')].find(el => el.textContent === '清空');
+  const dangerBg = getComputedStyle(clear).backgroundColor;
+  check(dangerBg !== 'rgba(0, 0, 0, 0)' && dangerBg !== getComputedStyle(panel()).backgroundColor,
+    '浅色主题下清空按钮底色可见');
+  key('ArrowDown');
+  check(getComputedStyle(clear).backgroundColor === dangerBg && getComputedStyle(clear).outlineStyle === 'solid',
+    '键盘选中时保留危险操作底色');
+  key('Escape');
+  submit('/clear');
+  const count = HistoryManager.length;
+  key('Enter');
+  check(!panel() && HistoryManager.length === count && count > 0, '清空确认默认回车仍然取消');
+  GM_setValue(prefix + 'position_help', { x: 8000, y: 8000 });
+  submit('/help');
+  check(inside(), '在小窗口重新打开时自动收回屏幕外的保存位置');
+  const right = rect().right;
+  Object.defineProperty(document.documentElement, 'clientWidth', { configurable: true, value: right - 50 });
+  window.dispatchEvent(new Event('resize'));
+  check(rect().right <= right - 59, '窗口缩小后重新限制面板位置');
+  delete document.documentElement.clientWidth;
+  window.dispatchEvent(new Event('resize'));
+  check(Math.abs(rect().right - right) < 2, '恢复窗口大小不丢失原位置');
+  pointer(header(), 'pointerdown', rect().left + 20, rect().top + 10);
+  key('Escape');
+  pointer(window, 'pointermove', 25, 25);
+  pointer(window, 'pointerup', 25, 25);
+  check(read('position_help').x === 8000, '拖动过程中关闭面板会清理监听且不保存意外位置');
+}
+
 async function measureFade() {
   submit('动画测试');
   input.value = '';
