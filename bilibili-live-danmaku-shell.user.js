@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Bilibili Live Danmaku Shell
 // @namespace    https://github.com/ArteM1s-wxk/BiliBili-Live-Enhance
-// @version      1.0.6
-// @description  为 Bilibili 直播间弹幕输入框增加类 Shell 的历史记录、搜索翻页、收藏标签、快捷补全与发送反馈
+// @version      1.1.0
+// @description  Bilibili 直播间弹幕历史、跨房间搜索、全局收藏、快捷补全、发送反馈与全量备份
 // @author       ArteM1s-wxk
 // @license      MIT
 // @homepageURL  https://github.com/ArteM1s-wxk/BiliBili-Live-Enhance
@@ -13,6 +13,7 @@
 // @run-at       document-start
 // @grant        unsafeWindow
 // @grant        GM_getValue
+// @grant        GM_listValues
 // @grant        GM_setValue
 // ==/UserScript==
 
@@ -24,10 +25,12 @@
     'color:#00a1d6;font-weight:bold', 'color:inherit');
 
   const LOG_PREFIX = '[BiliDanmakuShell]';
+  const VERSION = '1.1.0';
   const CONFIG = {
     STORAGE_PREFIX: 'bili_live_danmaku_shell',
     // 本地存储的硬上限；面板显示多少由设置里的 historyLimit 决定，互不影响
     MAX_HISTORY: 1000,
+    MAX_BACKUP_BYTES: 64 * 1024 * 1024,
     MAX_PINS: 50,
     MAX_TAGS_PER_PIN: 5,
     MAX_TAG_LENGTH: 12,
@@ -80,6 +83,7 @@
     _loadedRoomId = current;
     HistoryManager.load();
     PinManager.load();
+    GlobalPins.load();
     UI.hideAllPanels();
     InlineSuggest.hide();
     // 换房间后弹幕框很可能是新节点，缓存作废
@@ -146,21 +150,62 @@
   // ── 导入 / 导出 ───────────────────────────────────────────────
   //
   // 数据只在本地 Tampermonkey 存储里，导出成 JSON 方便备份/换浏览器。
-  // 导入只合并到当前房间：按文本去重，时间戳保留较新的；不访问网络。
+  // 仅在跨房间查询和备份时枚举键，旧版房间无需重新访问。
+  const APP_ID = 'bili-live-danmaku-shell';
+  const GLOBAL_PINS_KEY = CONFIG.STORAGE_PREFIX + '_globalPins';
+
+  function storedRooms(types = ['history', 'pins', 'mutedBlocks']) {
+    if (typeof GM_listValues !== 'function') throw new Error('请更新脚本并授权 GM_listValues 后刷新页面');
+    const rooms = new Set();
+    for (const key of GM_listValues()) {
+      if (!key.startsWith(CONFIG.STORAGE_PREFIX + '_')) continue;
+      const match = /^(history|pins|mutedBlocks)_(\d+|_global)$/.exec(key.slice(CONFIG.STORAGE_PREFIX.length + 1));
+      if (match && types.includes(match[1])) rooms.add(match[2]);
+    }
+    return [...rooms].sort();
+  }
+
+  function readList(key) {
+    const value = GM_getValue(key, []);
+    if (!Array.isArray(value)) throw new Error('本地数据格式异常：' + key);
+    return value;
+  }
+
+  function readHistory(room) {
+    return readList(storageKey('history', room)).map(normalizeHistoryEntry).filter(Boolean);
+  }
+
+  function readPins(key) {
+    return readList(key).map(item => PinManager.normalizeEntry(item)).filter(Boolean);
+  }
+
+  function buildFullExport() {
+    const rooms = storedRooms().map(roomId => ({
+      roomId,
+      history: readHistory(roomId),
+      pins: readPins(storageKey('pins', roomId)),
+      mutedBlocks: readList(storageKey('mutedBlocks', roomId)),
+    })).filter(room => room.history.length || room.pins.length || room.mutedBlocks.length);
+    return {
+      app: APP_ID, version: VERSION, scope: 'all', format: 1, exportedAt: new Date().toISOString(),
+      rooms, globalPins: readPins(GLOBAL_PINS_KEY), settings: { ...Settings._data },
+    };
+  }
 
   function buildExportPayload() {
     return {
-      app: 'bili-live-danmaku-shell',
-      version: '1.0.6',
+      app: APP_ID,
+      version: VERSION,
       exportedAt: new Date().toISOString(),
       roomId: getRoomId(),
-      history: HistoryManager.toExport(),
-      pins: PinManager.toExport(),
+      history: readHistory(getRoomId()),
+      pins: readPins(storageKey('pins', getRoomId())),
     };
   }
 
   function startDownload(filename, data) {
     var blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    if (blob.size > CONFIG.MAX_BACKUP_BYTES) throw new Error('文件超过 64 MB，请分房间导出');
     var url = URL.createObjectURL(blob);
     var a = document.createElement('a');
     a.href = url;
@@ -199,9 +244,9 @@
         cleanup();
         return;
       }
-      if (file.size > 5 * 1024 * 1024) {
+      if (file.size > CONFIG.MAX_BACKUP_BYTES) {
         cleanup();
-        onError('文件过大（超过 5MB）');
+        onError('文件过大（超过 64 MB）');
         return;
       }
       var reader = new FileReader();
@@ -220,26 +265,138 @@
     input.click();
   }
 
-  function validateImportPayload(data) {
-    if (!data || typeof data !== 'object') return '文件内容不是有效 JSON 对象';
-    if (!Array.isArray(data.history)) return '缺少 history 数组';
-    if (data.history.length > 5000) return '历史条目过多（最多 5000）';
-    if (data.pins !== undefined && !Array.isArray(data.pins)) return 'pins 必须是数组';
-    return '';
+  // 先校验整个文件并生成变更列表。全量备份使用原房间号，旧单房间文件仍导入当前房间。
+  function planImport(data, currentRoom) {
+    const full = data?.scope === 'all';
+    if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('需要 JSON 对象');
+    if (full) {
+      if (data.app !== APP_ID || data.format !== 1 || !Array.isArray(data.rooms) ||
+          !Array.isArray(data.globalPins) || !data.settings || typeof data.settings !== 'object' ||
+          Array.isArray(data.settings)) throw new Error('全量备份格式或版本不受支持');
+    } else if ('rooms' in data || 'scope' in data || 'globalPins' in data) {
+      throw new Error('无法识别备份范围');
+    }
+    const rooms = full ? data.rooms : [{ ...data, roomId: currentRoom }];
+    const changes = new Map();
+    const seen = new Set();
+    let addedHistory = 0, addedPins = 0, skipped = 0;
+
+    function mergePins(key, list) {
+      if (!Array.isArray(list)) throw new Error('收藏数据应为数组');
+      const pins = readPins(key);
+      const keys = new Set(pins.map(pinIdentity));
+      const tags = new Set(pins.flatMap(pin => pin.tags));
+      const before = pins.length;
+      for (const item of list) {
+        const pin = PinManager.normalizeEntry(item);
+        if (!pin || (typeof item !== 'string' && typeof item?.text !== 'string') ||
+            (item.tags !== undefined && (!Array.isArray(item.tags) ||
+              item.tags.some(tag => typeof tag !== 'string') || item.tags.length !== pin.tags.length))) {
+          throw new Error('收藏内容或标签无效');
+        }
+        const id = pinIdentity(pin);
+        if (keys.has(id)) continue;
+        if (pins.length >= CONFIG.MAX_PINS || new Set([...tags, ...pin.tags]).size > CONFIG.MAX_TAGS) {
+          skipped++;
+          continue;
+        }
+        pin.tags.forEach(tag => tags.add(tag));
+        keys.add(id);
+        pins.push(pin);
+      }
+      if (pins.length > before) changes.set(key, pins);
+      addedPins += pins.length - before;
+    }
+
+    for (const room of rooms) {
+      const id = room?.roomId;
+      if (typeof id !== 'string' || !/^(?:\d+|_global)$/.test(id) || seen.has(id)) {
+        throw new Error('房间号无效或重复');
+      }
+      seen.add(id);
+      if (!Array.isArray(room.history) || room.history.length > 5000) throw new Error('历史数据无效或超过 5000 条');
+      if (room.history.length) {
+        const old = readHistory(id);
+        const byText = new Map(old.map(entry => [entry.text, entry]));
+        for (const item of room.history) {
+          const entry = normalizeHistoryEntry(item);
+          if (!entry) throw new Error('历史内容无效');
+          const prev = byText.get(entry.text);
+          if (!prev || entry.ts > prev.ts) byText.set(entry.text, entry);
+        }
+        const entries = [...byText.values()].sort((a, b) => a.ts - b.ts);
+        skipped += Math.max(0, entries.length - CONFIG.MAX_HISTORY);
+        const merged = entries.slice(-CONFIG.MAX_HISTORY);
+        const existing = new Set(old.map(entry => entry.text));
+        addedHistory += merged.filter(entry => !existing.has(entry.text)).length;
+        changes.set(storageKey('history', id), merged);
+      }
+      mergePins(storageKey('pins', id), !full && room.pins === undefined ? [] : room.pins);
+      if (full) {
+        if (!Array.isArray(room.mutedBlocks) || room.mutedBlocks.some(t => typeof t !== 'string' || !t.trim())) {
+          throw new Error('屏蔽提示例外格式错误');
+        }
+        if (room.mutedBlocks.length) {
+          const key = storageKey('mutedBlocks', id);
+          changes.set(key, [...new Set([...readList(key), ...room.mutedBlocks])]);
+        }
+      }
+    }
+    if (full) {
+      mergePins(GLOBAL_PINS_KEY, data.globalPins);
+      const settings = { ...Settings._data };
+      for (const def of SETTINGS_SCHEMA) {
+        const value = data.settings[def.key];
+        if (value === undefined) continue;
+        const valid = def.type === 'enum' ? findEnumOption(def, value) :
+          def.type === 'number' ? Number.isInteger(value) && clampSetting(def, value) === value :
+          typeof value === 'boolean';
+        if (!valid) throw new Error('设置无效：' + def.label);
+        settings[def.key] = value;
+      }
+      changes.set(SETTINGS_KEY, settings);
+    }
+    const summary = '历史 +' + addedHistory + ' 条，收藏 +' + addedPins + ' 条' +
+      (skipped ? '，容量限制未保留 ' + skipped + ' 条' : '');
+    return { changes, full, summary };
   }
 
-  function exportCurrentRoom(onDone) {
+  // 存储 API 不提供事务。中途写入失败时，按相反顺序恢复已写入的值。
+  function commitChanges(changes) {
+    const undo = [];
+    try {
+      for (const [key, value] of changes) {
+        const before = GM_getValue(key, key === SETTINGS_KEY ? {} : []);
+        GM_setValue(key, value);
+        undo.push([key, before]);
+      }
+    } catch (err) {
+      let partial = false;
+      for (const [key, value] of undo.reverse()) {
+        try { GM_setValue(key, value); } catch (_) { partial = true; }
+      }
+      throw new Error(partial ? '恢复未完成，请检查本地数据' : '写入失败，请检查存储空间');
+    }
+  }
+
+  function exportBackup(allRooms, onDone) {
     ensureRoomContext();
     var msg;
     try {
-      var payload = buildExportPayload();
-      startDownload('bili-danmaku-' + payload.roomId + '-' + formatStamp(new Date()) + '.json', payload);
+      var payload = allRooms ? buildFullExport() : buildExportPayload();
+      const scope = allRooms ? 'all' : payload.roomId;
+      startDownload('bili-danmaku-' + scope + '-' + formatStamp(new Date()) + '.json', payload);
       try {
-        GM_setValue(storageKey('lastExport', payload.roomId), Date.now());
+        const now = Date.now();
+        GM_setValue(storageKey('lastExport', scope), now);
+        if (allRooms) {
+          for (const room of payload.rooms) GM_setValue(storageKey('lastExport', room.roomId), now);
+        }
       } catch (err) {
         console.warn(LOG_PREFIX, '无法记录备份时间', err);
       }
-      msg = '已发起导出：' + payload.history.length + ' 条历史、' + payload.pins.length + ' 条收藏';
+      msg = allRooms ? '已发起全量备份：' + payload.rooms.length + ' 个房间、' + payload.globalPins.length + ' 条全局收藏及设置'
+        : '已发起导出：' + payload.history.length + ' 条历史、' + payload.pins.length + ' 条收藏';
       UI.showToast(msg);
       if (onDone) onDone({ ok: true, message: msg });
       return true;
@@ -252,7 +409,7 @@
     }
   }
 
-  function importCurrentRoom(onDone) {
+  function importBackup(onDone) {
     var room = _loadedRoomId;
     function fail(msg) {
       UI.showToast(msg);
@@ -270,21 +427,27 @@
         fail('导入失败：文件不是有效 JSON');
         return;
       }
-      var invalid = validateImportPayload(data);
-      if (invalid) {
-        fail('导入失败：' + invalid);
-        return;
+      try {
+        const plan = planImport(data, room);
+        if (plan.full && !window.confirm('全量导入将按原房间号合并 ' + data.rooms.length +
+          ' 个房间的历史、收藏和屏蔽提示例外，合并全局收藏，并应用备份中的设置。\n' +
+          plan.summary + '\n历史保留最新 1000 条，收藏优先保留本地内容。是否继续？')) return;
+        if (room !== getRoomId() || room !== _loadedRoomId) return fail('房间已切换，请重新导入');
+        commitChanges(plan.changes);
+        HistoryManager.load();
+        PinManager.load();
+        if (plan.full) {
+          GlobalPins.load();
+          Settings.load();
+          UI.hideAllPanels();
+        } else if (!onDone) UI.hideAllPanels();
+        let msg = (plan.full ? '全量导入完成：' : '导入完成：') + plan.summary;
+        if (!plan.full && data.roomId && String(data.roomId) !== room) msg += '（来自房间 ' + data.roomId + '）';
+        UI.showToast(msg, 4500);
+        if (onDone) onDone({ ok: true, message: msg });
+      } catch (err) {
+        fail('导入失败：' + err.message);
       }
-      var addedHistory = HistoryManager.mergeEntries(data.history);
-      var addedPins = PinManager.mergePins(data.pins || []);
-      // 命令导入保持原样：导入后收起面板；面板按钮导入则保留面板并显示结果
-      if (!onDone) UI.hideAllPanels();
-      var msg = '导入完成：历史 +' + addedHistory + ' 条，收藏 +' + addedPins + ' 条';
-      if (data.roomId && String(data.roomId) !== getRoomId()) {
-        msg += '（来自房间 ' + data.roomId + '）';
-      }
-      UI.showToast(msg);
-      if (onDone) onDone({ ok: true, message: msg });
     }, function (msg) {
       fail('导入失败：' + msg);
     });
@@ -365,7 +528,13 @@
       max: 365,
       step: 1,
       label: '备份提醒间隔（天）',
-      desc: '0 关闭，1–365 天。按房间计算，进入时提醒，每天最多一次。用 /export 手动备份。',
+      desc: '0 关闭，1–365 天。进入直播间时提醒，每天最多一次。',
+    },
+    {
+      key: 'backupScope', type: 'enum', default: 'room',
+      label: '备份提醒范围',
+      desc: '分房间按 /export 计时，全量按 /export all 计时（包含全局收藏和设置）',
+      options: [{ value: 'room', label: '分房间' }, { value: 'all', label: '全量' }],
     },
   ];
 
@@ -434,7 +603,7 @@
       }
       try {
         GM_setValue(SETTINGS_KEY, this._data);
-        if (key === 'backupDays' && this._data.backupDays) backupBaseline();
+        if ((key === 'backupDays' || key === 'backupScope') && this._data.backupDays) backupBaseline();
       } catch (e) {
         console.warn(LOG_PREFIX, '保存设置失败：', e);
       }
@@ -463,9 +632,10 @@
 
   // 老版本没有导出时间。首次启用或首次进入房间时建立起点，调整天数不重置。
   function backupBaseline() {
-    var last = GM_getValue(storageKey('lastExport'), 0);
+    const scope = Settings.get('backupScope') === 'all' ? 'all' : _loadedRoomId;
+    var last = GM_getValue(storageKey('lastExport', scope), 0);
     if (last > 0) return last;
-    var key = storageKey('backupSince');
+    var key = storageKey('backupSince', scope);
     var since = GM_getValue(key, 0);
     if (since > 0) return since;
     var now = Date.now();
@@ -481,13 +651,17 @@
     if (!days || _loadedRoomId === '_global' || reminderDeferred) return;
     try {
       var since = backupBaseline();
-      if (!HistoryManager.length && !PinManager._pins.length) return;
+      const full = Settings.get('backupScope') === 'all';
+      if (!full && !HistoryManager.length && !PinManager._pins.length) return;
       var now = new Date();
       if (now.getTime() - since < days * 86400000) return;
       var key = CONFIG.STORAGE_PREFIX + '_remindedDay';
       var today = now.toDateString();
       if (GM_getValue(key, '') === today) return;
-      UI.showToast('本房间已满 ' + days + ' 天未备份，输入 /export 导出历史和收藏', 7000);
+      if (full && !GlobalPins._pins.length && !storedRooms().some(id =>
+        ['history', 'pins', 'mutedBlocks'].some(type => readList(storageKey(type, id)).length))) return;
+      UI.showToast(full ? '已满 ' + days + ' 天未全量备份，输入 /export all 导出全部数据'
+        : '本房间已满 ' + days + ' 天未备份，输入 /export 导出历史和收藏', 7000);
       reminderToast = UI._toastEl;
       GM_setValue(key, today);
     } catch (err) {
@@ -651,12 +825,10 @@
       if (!t) return;
       // 切房后迟到的响应只合并到原房间，不替换当前房间的内存数据。
       const current = room === _loadedRoomId;
-      let history = this._history;
+      let history;
       try {
-        if (!current) {
-          const raw = GM_getValue(storageKey('history', room), []);
-          history = raw.map(normalizeHistoryEntry).filter(Boolean);
-        }
+        // 全量导入可能刚从另一个标签页写入了本房间。
+        history = readHistory(room);
         if (history.some(item => item.text === t && item.ts > ts)) return;
         history = history.filter(item => item.text !== t);
         const later = history.findIndex(item => item.ts > ts);
@@ -773,35 +945,6 @@
       });
     },
 
-    // 导入合并：按文本去重，重复条目保留较新的时间戳；返回新增条数
-    mergeEntries(list) {
-      if (!Array.isArray(list)) return 0;
-      var indexByText = {};
-      for (var i = 0; i < this._history.length; i++) {
-        indexByText[this._history[i].text] = i;
-      }
-      var added = 0;
-      for (var j = 0; j < list.length; j++) {
-        var entry = normalizeHistoryEntry(list[j]);
-        if (!entry) continue;
-        if (Object.prototype.hasOwnProperty.call(indexByText, entry.text)) {
-          var existing = this._history[indexByText[entry.text]];
-          if (entry.ts > existing.ts) existing.ts = entry.ts;
-        } else {
-          indexByText[entry.text] = this._history.length;
-          this._history.push(entry);
-          added++;
-        }
-      }
-      while (this._history.length > CONFIG.MAX_HISTORY) {
-        this._history.shift();
-      }
-      this.persist();
-      this._index = this._history.length;
-      this._draft = '';
-      this._browseValue = null;
-      return added;
-    },
   };
 
   // ── SendTracker ───────────────────────────────────────────────
@@ -1078,6 +1221,7 @@
 
   const PinManager = {
     _pins: [],
+    key() { return storageKey('pins'); },
 
     normalizeEntry(item) {
       var text = '';
@@ -1122,33 +1266,30 @@
     },
 
     load() {
-      var changed = false;
       try {
-        var raw = GM_getValue(storageKey('pins'), null);
-        if (Array.isArray(raw)) {
-          var normalized = [];
-          for (var i = 0; i < raw.length; i++) {
-            var entry = this.normalizeEntry(raw[i]);
-            if (entry) normalized.push(entry);
-          }
-          while (normalized.length > CONFIG.MAX_PINS) normalized.shift();
-          changed = JSON.stringify(raw) !== JSON.stringify(normalized);
-          this._pins = normalized;
-        } else {
-          this._pins = [];
-        }
-      } catch (e) {
-        console.warn(LOG_PREFIX, '加载收藏列表失败：', e);
+        this._pins = readPins(this.key());
+        this._snapshot = JSON.stringify(this._pins);
+      } catch (err) {
+        console.warn(LOG_PREFIX, '加载收藏列表失败', err);
         this._pins = [];
+        this._snapshot = null;
       }
-      if (changed) this.persist();
     },
 
     persist() {
+      // 其他房间的标签页也可能在修改共享列表。发现变化时保留编辑前的索引，不覆盖新版本。
       try {
-        GM_setValue(storageKey('pins'), this._pins);
-      } catch (e) {
-        console.warn(LOG_PREFIX, '保存收藏列表失败：', e);
+        if (JSON.stringify(readPins(this.key())) !== this._snapshot) {
+          throw new Error('收藏已变更，请重新打开面板');
+        }
+        GM_setValue(this.key(), this._pins);
+        this._snapshot = JSON.stringify(this._pins);
+        return true;
+      } catch (err) {
+        this._pins = JSON.parse(this._snapshot || '[]');
+        this.lastError = err.message || '保存收藏失败';
+        UI.showToast(this.lastError);
+        return false;
       }
     },
 
@@ -1161,17 +1302,16 @@
           return { ok: false, reason: '已在收藏中（未标记）' };
         }
       }
+      if (this._pins.length >= CONFIG.MAX_PINS) return { ok: false, reason: '收藏列表已满，请先整理收藏' };
       this._pins.push({ text: t, tags: [] });
-      while (this._pins.length > CONFIG.MAX_PINS) this._pins.shift();
-      this.persist();
+      if (!this.persist()) return { ok: false, reason: this.lastError };
       return { ok: true };
     },
 
     remove(index) {
       if (index < 0 || index >= this._pins.length) return false;
       this._pins.splice(index, 1);
-      this.persist();
-      return true;
+      return this.persist();
     },
 
     swap(i, j) {
@@ -1179,8 +1319,7 @@
       var tmp = this._pins[i];
       this._pins[i] = this._pins[j];
       this._pins[j] = tmp;
-      this.persist();
-      return true;
+      return this.persist();
     },
 
     moveUp(index) { return this.swap(index, index - 1); },
@@ -1207,11 +1346,11 @@
         }
       }
       if (removed > 0) {
-        this.persist();
+        if (!this.persist()) return { pinned: true, removed: 0, reason: this.lastError };
         return { pinned: false, removed: removed };
       }
       var res = this.add(t);
-      return { pinned: res.ok, removed: 0 };
+      return { pinned: res.ok, removed: 0, reason: res.reason };
     },
 
     getAll() {
@@ -1230,7 +1369,7 @@
 
     tagStats() {
       var order = [];
-      var counts = {};
+      var counts = Object.create(null);
       for (var i = 0; i < this._pins.length; i++) {
         for (var j = 0; j < this._pins[i].tags.length; j++) {
           var t = this._pins[i].tags[j];
@@ -1252,16 +1391,12 @@
     setTags(index, tags) {
       if (index < 0 || index >= this._pins.length) return { ok: false, reason: '收藏不存在' };
       var cleaned = this.cleanTags(tags || []);
-      var distinct = this._distinctTags();
-      for (var i = 0; i < cleaned.length; i++) {
-        if (this._pins[index].tags.indexOf(cleaned[i]) < 0 &&
-            distinct.indexOf(cleaned[i]) < 0 &&
-            distinct.length >= CONFIG.MAX_TAGS) {
-          return { ok: false, reason: '标签总数已达上限（' + CONFIG.MAX_TAGS + ' 个）' };
-        }
+      const tagsAfter = this._pins.flatMap((pin, i) => i === index ? cleaned : pin.tags);
+      if (new Set(tagsAfter).size > CONFIG.MAX_TAGS) {
+        return { ok: false, reason: '标签总数已达上限（' + CONFIG.MAX_TAGS + ' 个）' };
       }
       this._pins[index].tags = cleaned;
-      this.persist();
+      if (!this.persist()) return { ok: false, reason: this.lastError };
       return { ok: true };
     },
 
@@ -1284,8 +1419,7 @@
       var at = tags.indexOf(tag);
       if (at < 0) return false;
       tags.splice(at, 1);
-      this.persist();
-      return true;
+      return this.persist();
     },
 
     updateText(index, text) {
@@ -1303,7 +1437,7 @@
         }
       }
       entry.text = next;
-      this.persist();
+      if (!this.persist()) return { ok: false, reason: this.lastError };
       return { ok: true, changed: true };
     },
 
@@ -1330,7 +1464,7 @@
         }
         changed++;
       }
-      if (changed > 0) this.persist();
+      if (changed && !this.persist()) return { ok: false, reason: this.lastError };
       return { ok: true, changed: changed };
     },
 
@@ -1338,32 +1472,33 @@
       return this._pins.map(function (p) { return { text: p.text, tags: p.tags.slice() }; });
     },
 
-    // 导入合并：按“文本 + 标签集合”去重，超出上限时丢弃最早的收藏
-    mergePins(list) {
-      if (!Array.isArray(list)) return 0;
-      var existing = {};
-      for (var i = 0; i < this._pins.length; i++) {
-        existing[this._pinKey(this._pins[i])] = true;
-      }
-      var added = 0;
-      for (var j = 0; j < list.length; j++) {
-        var entry = this.normalizeEntry(list[j]);
-        if (!entry) continue;
-        var key = this._pinKey(entry);
-        if (existing[key]) continue;
-        existing[key] = true;
-        this._pins.push(entry);
-        added++;
-      }
-      while (this._pins.length > CONFIG.MAX_PINS) this._pins.shift();
-      this.persist();
-      return added;
-    },
-
-    _pinKey(entry) {
-      return entry.text + '\u0000' + entry.tags.slice().sort().join('\u0001');
-    },
   };
+
+  // 全局收藏独立于没有房间号的旧版 _global 存储，沿用相同的标签、编辑和排序规则。
+  const GlobalPins = { ...PinManager, _pins: [], key: () => GLOBAL_PINS_KEY };
+
+  function pinIdentity(pin) {
+    return JSON.stringify([pin.text, [...pin.tags].sort()]);
+  }
+
+  function movePin(source, target, index) {
+    if (_loadedRoomId !== getRoomId()) throw new Error('房间已切换，请重新打开收藏');
+    const from = readPins(source.key());
+    const to = readPins(target.key());
+    if (!from[index] || JSON.stringify(from) !== JSON.stringify(source._pins)) {
+      source.load();
+      throw new Error('收藏已变更，请重新选择');
+    }
+    const pin = from[index];
+    if (to.some(p => pinIdentity(p) === pinIdentity(pin))) throw new Error('目标列表已有相同内容和标签');
+    if (to.length >= CONFIG.MAX_PINS) throw new Error('目标收藏列表已满');
+    to.push(pin);
+    if (new Set(to.flatMap(p => p.tags)).size > CONFIG.MAX_TAGS) throw new Error('目标列表标签数量超限');
+    from.splice(index, 1);
+    commitChanges([[target.key(), to], [source.key(), from]]);
+    source.load();
+    target.load();
+  }
 
   // ── UI ────────────────────────────────────────────────────────
 
@@ -1633,10 +1768,61 @@
 
     _panelEl: null,
 
-    showHistoryPanel(historyList, input, title, initialQuery) {
+    scopeTabs(parent, input, active, search) {
+      const history = active === 'history' || active === 'allHistory';
+      const tabs = history ? [['history', '本房间'], ['allHistory', '全部房间']] :
+        [['room', '本房间'], ['global', '全局'], ['allPins', '全部收藏']];
+      const bar = document.createElement('div');
+      bar.style.setProperty('display', 'flex', 'important');
+      bar.style.setProperty('gap', '6px', 'important');
+      bar.style.setProperty('margin-bottom', '10px', 'important');
+      for (const [id, label] of tabs) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = label;
+        btn.setAttribute('aria-pressed', String(active === id));
+        btn.setAttribute('data-bds-scope', id);
+        const selected = active === id;
+        const styles = {
+          flex: '1', border: 'none', 'border-radius': '6px', 'font-size': '13px',
+          padding: '6px 0', cursor: selected ? 'default' : 'pointer',
+          background: selected ? this._theme.accent : 'rgba(255,255,255,0.07)',
+          color: selected ? '#101010' : this._theme.textSecondary,
+        };
+        for (const [key, val] of Object.entries(styles)) btn.style.setProperty(key, val, 'important');
+        btn.onclick = () => {
+          if (selected) return;
+          const query = search ? search.value : '';
+          if (id === 'history') this.showHistoryPanel(HistoryManager.getAll(), input, '历史弹幕', query);
+          else if (id === 'allHistory' || id === 'allPins') this.showAcrossRooms(input, id, query);
+          else this.showPinsPanel(input, id === 'global');
+        };
+        bar.appendChild(btn);
+      }
+      parent.appendChild(bar);
+    },
+
+    showAcrossRooms(input, view, query = '') {
+      const pins = view === 'allPins';
+      try {
+        const entries = [];
+        const append = (list, source) => {
+          for (const entry of list) entries.push({ ...entry, source });
+        };
+        if (pins) append(readPins(GLOBAL_PINS_KEY), '全局');
+        for (const id of storedRooms([pins ? 'pins' : 'history'])) {
+          const list = pins ? readPins(storageKey('pins', id)) : readHistory(id).reverse();
+          append(list, id === '_global' ? '未识别房间' : '房间 ' + id);
+        }
+        if (!pins) entries.sort((a, b) => b.ts - a.ts);
+        this.showHistoryPanel(entries, input, pins ? '全部收藏 · 点击填入' : '跨房间历史', query, view);
+      } catch (err) { this.showToast('读取全部房间失败：' + err.message, 5000); }
+    },
+
+    showHistoryPanel(historyList, input, title, initialQuery, view = 'history') {
       this.hideAllPanels();
       var self = this;
-      var all = (historyList || []).slice();
+      var all = historyList || [];
       var pageSize = CONFIG.HISTORY_PANEL_LIMIT;
       var state = { query: initialQuery || '', page: 0, pages: 1 };
 
@@ -1647,7 +1833,11 @@
       var body = shell.body;
       panel.style.setProperty('max-height', 'min(560px, calc(100vh - 140px))', 'important');
 
-      var search = this._makeSearchInput('搜索历史弹幕…');
+      const pins = view === 'allPins';
+      if (!pins) PinManager.load();
+      var search = this._makeSearchInput(pins ? '搜索收藏、房间号或标签…' :
+        view === 'allHistory' ? '搜索历史弹幕或房间号…' : '搜索历史弹幕…');
+      this.scopeTabs(body, input, view, search);
       search.value = state.query;
       body.appendChild(search);
 
@@ -1693,7 +1883,9 @@
         var q = state.query.trim().toLowerCase();
         var items = [];
         for (var i = 0; i < all.length; i++) {
-          if (!q || all[i].text.toLowerCase().indexOf(q) !== -1) items.push(all[i]);
+          const entry = all[i];
+          if (!q || entry.text.toLowerCase().includes(q) || entry.source?.includes(q) ||
+              entry.tags?.some(tag => tag.toLowerCase().includes(q))) items.push(entry);
         }
 
         var pages = Math.max(1, Math.ceil(items.length / pageSize));
@@ -1708,7 +1900,7 @@
 
         if (items.length === 0) {
           var emptyEl = document.createElement('div');
-          emptyEl.textContent = all.length === 0 ? '暂无历史弹幕' : '没有匹配的历史弹幕';
+          emptyEl.textContent = (all.length ? '没有匹配的' : '暂无') + (pins ? '收藏' : '历史弹幕');
           emptyEl.style.setProperty('color', UI._theme.textSecondary, 'important');
           emptyEl.style.setProperty('text-align', 'center', 'important');
           emptyEl.style.setProperty('padding', '16px 0', 'important');
@@ -1724,7 +1916,7 @@
                 InputAdapter.setValue(input, text);
                 InputAdapter.moveCursorToEnd(input);
                 UI.hideHistoryPanel();
-                UI.showToast('已填入历史弹幕');
+                UI.showToast(pins ? '已填入收藏弹幕' : '已填入历史弹幕');
               };
 
               var num = document.createElement('span');
@@ -1745,6 +1937,14 @@
               span.style.setProperty('flex', '1', 'important');
               item.appendChild(span);
 
+              if (entry.source) {
+                const source = document.createElement('small');
+                source.textContent = [entry.source, ...(entry.tags || [])].join(' · ');
+                source.style.setProperty('display', 'block', 'important');
+                source.style.setProperty('color', UI._theme.accent, 'important');
+                source.style.setProperty('font-size', '11px', 'important');
+                span.appendChild(source);
+              }
               if (entry.ts) {
                 var timeEl = document.createElement('span');
                 timeEl.textContent = formatTimeAgo(entry.ts);
@@ -1759,6 +1959,7 @@
 
               var star = document.createElement('span');
               var isPinned = PinManager.isPinned(text);
+              star.title = '收藏到本房间或取消本房间收藏';
               star.textContent = isPinned ? '★' : '☆';
               star.style.setProperty('font-size', '16px', 'important');
               star.style.setProperty('cursor', 'pointer', 'important');
@@ -1778,15 +1979,17 @@
                 var res = PinManager.togglePin(text);
                 star.textContent = res.pinned ? '★' : '☆';
                 star.style.setProperty('color', res.pinned ? UI._theme.starGold : UI._theme.textMuted, 'important');
-                if (res.pinned) {
-                  UI.showToast('已收藏');
+                if (view === 'allHistory') render();
+                if (res.reason) UI.showToast(res.reason);
+                else if (res.pinned) {
+                  UI.showToast('已收藏到本房间');
                 } else if (res.removed > 1) {
                   UI.showToast('已取消收藏（' + res.removed + ' 条副本）');
                 } else if (res.removed === 1) {
                   UI.showToast('已取消收藏');
                 }
               });
-              item.appendChild(star);
+              if (!pins) item.appendChild(star);
 
               item.addEventListener('click', function () {
                 applyHistoryItem();
@@ -1872,7 +2075,9 @@
 
     _pinsPanelEl: null,
 
-    showPinsPanel(input) {
+    showPinsPanel(input, global = false) {
+      const manager = global ? GlobalPins : PinManager;
+      manager.load();
       this.hideAllPanels();
       var self = this;
       var state = { query: '', tagFilter: null, editor: null, focusEditor: false, textEditor: null, focusTextEditor: false };
@@ -1885,6 +2090,7 @@
       var panel = shell.panel;
       var body = shell.body;
 
+      this.scopeTabs(body, input, global ? 'global' : 'room');
       var search = this._makeSearchInput('搜索弹幕或标签…');
       body.appendChild(search);
 
@@ -1977,7 +2183,7 @@
           ev.stopPropagation();
           if (ev.key === 'Enter') {
             ev.preventDefault();
-            var res = PinManager.updateText(entry.index, inp.value);
+            var res = manager.updateText(entry.index, inp.value);
             if (!res.ok) {
               UI.showToast(res.reason);
               return;
@@ -2009,7 +2215,7 @@
           ev.stopPropagation();
           if (ev.key === 'Enter') {
             ev.preventDefault();
-            var res = PinManager.renameTag(oldTag, inp.value.trim());
+            var res = manager.renameTag(oldTag, inp.value.trim());
             if (!res.ok) {
               UI.showToast(res.reason);
               return;
@@ -2050,7 +2256,7 @@
       }
 
       function addTagFromEditor(entry, tag) {
-        var res = PinManager.addTags(entry.index, [tag]);
+        var res = manager.addTags(entry.index, [tag]);
         if (!res.ok) {
           UI.showToast(res.reason);
           return;
@@ -2060,7 +2266,7 @@
       }
 
       function commitEditorInput(entry, inp) {
-        var parsed = PinManager.parseTagInput(inp.value);
+        var parsed = manager.parseTagInput(inp.value);
         if (parsed.invalid.length > 0) {
           UI.showToast('标签需为 1–' + CONFIG.MAX_TAG_LENGTH + ' 个字符且不含空格');
         }
@@ -2068,7 +2274,7 @@
           if (parsed.invalid.length === 0) closeTagEditor(true);
           return;
         }
-        var res = PinManager.addTags(entry.index, parsed.tags);
+        var res = manager.addTags(entry.index, parsed.tags);
         if (!res.ok) {
           UI.showToast(res.reason);
           return;
@@ -2101,7 +2307,7 @@
         box.appendChild(title);
 
         var avail = [];
-        var stats = PinManager.tagStats();
+        var stats = manager.tagStats();
         for (var i = 0; i < stats.length; i++) {
           if (entry.tags.indexOf(stats[i].tag) < 0) avail.push(stats[i].tag);
         }
@@ -2174,9 +2380,9 @@
       }
 
       function render() {
-        var pins = PinManager.getAll();
-        var stats = PinManager.tagStats();
-        var untagged = PinManager.untaggedCount();
+        var pins = manager.getAll();
+        var stats = manager.tagStats();
+        var untagged = manager.untaggedCount();
         var tagNames = stats.map(function (s) { return s.tag; });
 
         // 当前选中的标签被重命名/删除后回退到“全部”
@@ -2279,7 +2485,7 @@
               item.appendChild(line);
 
               var badge = document.createElement('span');
-              badge.textContent = '#' + (entry.index + 1);
+              badge.textContent = (global ? '#g' : '#') + (entry.index + 1);
               badge.style.setProperty('flex-shrink', '0', 'important');
               badge.style.setProperty('margin-right', '8px', 'important');
               badge.style.setProperty('font-size', '11px', 'important');
@@ -2357,7 +2563,7 @@
               } else {
                 upBtn.addEventListener('click', function (e) {
                   e.stopPropagation();
-                  PinManager.swap(entries[pos].index, entries[pos - 1].index);
+                  manager.swap(entries[pos].index, entries[pos - 1].index);
                   afterMutation();
                 });
               }
@@ -2370,7 +2576,7 @@
               } else {
                 downBtn.addEventListener('click', function (e) {
                   e.stopPropagation();
-                  PinManager.swap(entries[pos].index, entries[pos + 1].index);
+                  manager.swap(entries[pos].index, entries[pos + 1].index);
                   afterMutation();
                 });
               }
@@ -2379,7 +2585,7 @@
               var delBtn = makeBtn('✕', '删除这条收藏');
               delBtn.addEventListener('click', function (e) {
                 e.stopPropagation();
-                PinManager.remove(entry.index);
+                manager.remove(entry.index);
                 afterMutation();
               });
               actions.appendChild(delBtn);
@@ -2426,7 +2632,7 @@
                   x.style.setProperty('opacity', '0.7', 'important');
                   x.addEventListener('click', function (e) {
                     e.stopPropagation();
-                    PinManager.removeTag(entry.index, tag);
+                    manager.removeTag(entry.index, tag);
                     afterMutation();
                   });
                   pill.appendChild(x);
@@ -2451,6 +2657,21 @@
                 tagsWrap.appendChild(addTag);
               }
 
+              const transfer = makeBtn(global ? '移到本房间' : '移到全局', global
+                ? '仅保留在本房间，其他直播间将不再共享' : '移入全局收藏，在所有直播间可用');
+              transfer.style.setProperty('width', 'auto', 'important');
+              transfer.style.setProperty('padding', '0 8px', 'important');
+              transfer.style.setProperty('margin-left', 'auto', 'important');
+              transfer.style.setProperty('color', UI._theme.accent, 'important');
+              transfer.addEventListener('click', function (e) {
+                e.stopPropagation();
+                try {
+                  movePin(manager, global ? PinManager : GlobalPins, entry.index);
+                  UI.showToast(global ? '已移到本房间收藏' : '已移到全局收藏');
+                } catch (err) { UI.showToast(err.message); }
+                afterMutation();
+              });
+              tagsWrap.appendChild(transfer);
               item.appendChild(tagsWrap);
               if (state.editor === entry.index) {
                 item.appendChild(buildTagEditor(entry));
@@ -2492,7 +2713,7 @@
       // 搜索框为空时 ←/→ 在“全部/未标记/各标签”之间切换
       panel._bdsFlipTag = function (delta) {
         var filters = [null, ''];
-        var stats = PinManager.tagStats();
+        var stats = manager.tagStats();
         for (var i = 0; i < stats.length; i++) filters.push(stats[i].tag);
         var at = filters.indexOf(state.tagFilter);
         if (at < 0) at = 0;
@@ -2541,13 +2762,17 @@
       var body = shell.body;
       var rows = [
         ['/his', '查看历史（支持搜索、翻页）'],
+        ['/his all', '跨房间搜索全部历史，可追加关键词或房间号'],
         ['/pins', '收藏列表（搜索、标签筛选、管理标签、修改内容）'],
+        ['/pins all', '搜索全局与所有房间的收藏，点击填入'],
         ['/pin 内容', '收藏一条弹幕（之后再打标签）'],
-        ['#N', '发送第 N 条收藏（如 #1）'],
+        ['/gpin 内容', '添加全局收藏，输入 /gpins 管理'],
+        ['#N / #gN', '发送本房间 / 全局第 N 条收藏（如 #1、#g1）'],
         ['!关键词', '打开历史并搜索关键词'],
         ['//文本', '发送以 / 开头的原文（去掉一个 /）'],
         ['/export', '导出当前房间历史与收藏（JSON）'],
-        ['/import', '从 JSON 合并历史与收藏到当前房间'],
+        ['/export all', '备份全部房间、全局收藏和设置'],
+        ['/import', '自动识别单房间或全量 JSON 备份'],
         ['/clear', '清空本房间历史（需确认）'],
         ['/debug', '输出输入框诊断信息到控制台'],
         ['/settings', '打开设置（/set 同效）'],
@@ -2777,7 +3002,7 @@
         })(SETTINGS_SCHEMA[i]);
       }
 
-      // 数据操作：导出/导入当前房间的历史与收藏
+      // 数据操作
       var dataTitle = document.createElement('div');
       dataTitle.textContent = '数据';
       dataTitle.style.setProperty('margin-top', '12px', 'important');
@@ -2789,7 +3014,8 @@
       body.appendChild(dataTitle);
 
       var dataRow = document.createElement('div');
-      dataRow.style.setProperty('display', 'flex', 'important');
+      dataRow.style.setProperty('display', 'grid', 'important');
+      dataRow.style.setProperty('grid-template-columns', '1fr 1fr', 'important');
       dataRow.style.setProperty('gap', '8px', 'important');
       dataRow.style.setProperty('margin-top', '8px', 'important');
       body.appendChild(dataRow);
@@ -2832,10 +3058,13 @@
       }
 
       makeDataButton('导出 JSON', function () {
-        exportCurrentRoom(showDataStatus);
-      });
+        exportBackup(false, showDataStatus);
+      }).title = '仅导出本房间的历史与收藏';
+      makeDataButton('导出全量备份', function () {
+        exportBackup(true, showDataStatus);
+      }).title = '导出全部房间、全局收藏、屏蔽提示例外及设置';
       makeDataButton('导入 JSON', function () {
-        importCurrentRoom(showDataStatus);
+        importBackup(showDataStatus);
       });
       const room = _loadedRoomId;
       makeDataButton('恢复屏蔽提示', function () {
@@ -3100,12 +3329,14 @@
         }
       }
       if (mode === 'pins' || mode === 'both') {
-        var pins = PinManager.getAll();
-        for (i = 0; i < pins.length; i++) {
-          pool.push({ text: pins[i].text, badge: '收藏' + (pins[i].tags.length ? ' · ' + pins[i].tags.join('/') : '') });
+        for (const manager of [PinManager, GlobalPins]) {
+          const label = manager === GlobalPins ? '全局' : '收藏';
+          for (const pin of manager._pins) {
+            pool.push({ text: pin.text, badge: label + (pin.tags.length ? ' · ' + pin.tags.join('/') : '') });
+          }
         }
       }
-      var seen = {};
+      var seen = Object.create(null);
       var out = [];
       for (i = 0; i < pool.length; i++) {
         var text = pool[i].text;
@@ -3645,6 +3876,12 @@
         pinsPanel._bdsFlipTag(e.key === 'ArrowRight' ? 1 : -1);
         return;
       }
+      if (e.key === 'Enter' && activeEl?.hasAttribute('data-bds-scope')) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        activeEl.click();
+        return;
+      }
       if (e.key === 'Enter' && UI.navApply()) {
         // 面板里按 Enter 只负责“填入”，不发送：吞掉这次 Enter，
         // 否则填入的弹幕会被站点立刻发出去。
@@ -3746,21 +3983,20 @@
       return;
     }
 
-    // /export — 导出当前房间的历史与收藏为 JSON
-    if (trimmed === '/export') {
+    if (trimmed === '/export' || /^\/export\s+all$/.test(trimmed)) {
       e.preventDefault();
       e.stopImmediatePropagation();
       InputAdapter.clear(activeEl);
-      exportCurrentRoom();
+      exportBackup(trimmed !== '/export');
       return;
     }
 
-    // /import — 从 JSON 合并到当前房间
+    // /import 自动识别单房间和全量格式
     if (trimmed === '/import') {
       e.preventDefault();
       e.stopImmediatePropagation();
       InputAdapter.clear(activeEl);
-      importCurrentRoom();
+      importBackup();
       return;
     }
 
@@ -3777,27 +4013,34 @@
       return;
     }
 
-    // /pin xxx — 快速收藏
-    var pinMatch = trimmed.match(/^\/pin\s+([\s\S]+)$/);
+    var pinMatch = trimmed.match(/^\/(g?)pin\s+([\s\S]+)$/);
     if (pinMatch) {
       e.preventDefault();
       e.stopImmediatePropagation();
-      var pinContent = pinMatch[1].trim();
-      if (pinContent) {
-        var pinRes = PinManager.add(pinContent);
-        InputAdapter.clear(activeEl);
-        UI.showToast(pinRes.ok ? '已收藏：' + pinContent : pinRes.reason);
-      }
+      const manager = pinMatch[1] ? GlobalPins : PinManager;
+      manager.load();
+      const content = pinMatch[2].trim();
+      const pinRes = manager.add(content);
+      if (pinRes.ok) InputAdapter.clear(activeEl);
+      UI.showToast(pinRes.ok ? (pinMatch[1] ? '已全局收藏：' : '已收藏：') + content : pinRes.reason);
       return;
     }
 
-    // /pins — 查看收藏列表
-    if (trimmed === '/pins') {
+    const across = trimmed.match(/^\/(his|history|pins)\s+all(?:\s+([\s\S]+))?$/);
+    if (across) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      InputAdapter.clear(activeEl);
+      UI.showAcrossRooms(activeEl, across[1] === 'pins' ? 'allPins' : 'allHistory', across[2]);
+      return;
+    }
+
+    if (trimmed === '/pins' || trimmed === '/gpins') {
       e.preventDefault();
       e.stopImmediatePropagation();
       InputAdapter.clear(activeEl);
       UI.hidePinsPanel();
-      UI.showPinsPanel(activeEl);
+      UI.showPinsPanel(activeEl, trimmed === '/gpins');
       return;
     }
 
@@ -3839,12 +4082,14 @@
       return;
     }
 
-    // #N 快速发送收藏
-    var hashMatch = trimmed.match(/^#(\d+)$/);
+    // 本房间与全局编号独立，新增全局收藏不改变原 #N 的含义。
+    var hashMatch = trimmed.match(/^#(g?)(\d+)$/i);
     if (hashMatch) {
-      var n = parseInt(hashMatch[1], 10);
-      if (n >= 1 && n <= PinManager._pins.length) {
-        var pinContent = PinManager._pins[n - 1].text;
+      const manager = hashMatch[1] ? GlobalPins : PinManager;
+      manager.load();
+      var n = parseInt(hashMatch[2], 10);
+      if (n >= 1 && n <= manager._pins.length) {
+        var pinContent = manager._pins[n - 1].text;
         InputAdapter.setValue(activeEl, pinContent);
         InputAdapter.moveCursorToEnd(activeEl);
         SendTracker.arm(pinContent, activeEl);
@@ -3853,7 +4098,7 @@
       } else {
         e.preventDefault();
         e.stopImmediatePropagation();
-        UI.showToast('收藏编号无效：#' + n + '（共 ' + PinManager._pins.length + ' 条）');
+        UI.showToast('收藏编号无效：' + trimmed + '（共 ' + manager._pins.length + ' 条）');
         return;
       }
     }
@@ -3861,7 +4106,7 @@
     if (trimmed.startsWith('/')) {
       e.preventDefault();
       e.stopImmediatePropagation();
-      UI.showToast(trimmed === '/pin' ? '请输入 /pin 收藏内容' : '未知命令，输入 /help 查看帮助。发送原文请以 // 开头', 4000);
+      UI.showToast(/^\/g?pin$/.test(trimmed) ? '请输入 ' + trimmed + ' 收藏内容' : '未知命令，输入 /help 查看帮助。发送原文请以 // 开头', 4000);
       return;
     }
 
@@ -3932,7 +4177,7 @@
       if (!text) return;
       if (e.type === 'click') {
         handleSubmit(e, input, text);
-      } else if (/^(\/|[!！].|#\d+$)/.test(text)) {
+      } else if (/^(\/|[!！].|#g?\d+$)/i.test(text)) {
         e.preventDefault();
         e.stopImmediatePropagation();
       }
@@ -3953,9 +4198,11 @@
     refreshKnownInput: function () { return resolveKnownInput(true); },
     HistoryManager: HistoryManager,
     PinManager: PinManager,
+    GlobalPins,
     Settings: Settings,
     getRoomId: getRoomId,
     buildExportPayload: buildExportPayload,
+    buildFullExport,
     InlineSuggest: InlineSuggest,
     get config() { return CONFIG; },
   };
@@ -3966,13 +4213,14 @@
       Settings.load();
       HistoryManager.load();
       PinManager.load();
+      GlobalPins.load();
       _loadedRoomId = getRoomId();
       _loadedPath = window.location.pathname;
       installKeyHandler();
       InlineSuggest.init();
       resolveKnownInput(true);
       watchKnownInput();
-      console.log(LOG_PREFIX, 'v1.0.6 启动完成，房间 ' + getRoomId() +
+      console.log(LOG_PREFIX, 'v' + VERSION + ' 启动完成，房间 ' + getRoomId() +
         '，历史 ' + HistoryManager.length + ' 条（面板显示最近 ' + Settings.get('historyLimit') + ' 条），收藏 ' +
         PinManager._pins.length + ' 条（' + PinManager.tagStats().length + ' 个标签），发送确认=' +
         Settings.get('sendMode') + '，输入补全=' + Settings.get('inlineSuggest'));
@@ -3982,6 +4230,7 @@
       document.addEventListener('visibilitychange', function () {
         if (!document.hidden) {
           ensureRoomContext();
+          if (!UI._pinsPanelEl) GlobalPins.load();
           if (reminderDeferred) checkBackupReminder();
         }
       });

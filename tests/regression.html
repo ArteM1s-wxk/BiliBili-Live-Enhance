@@ -8,6 +8,7 @@ function GM_getValue(key, fallback) {
   return store.has(key) ? structuredClone(store.get(key)) : fallback;
 }
 function GM_setValue(key, value) { store.set(key, structuredClone(value)); }
+function GM_listValues() { return [...store.keys()]; }
 let downloads = 0;
 HTMLAnchorElement.prototype.click = function () { downloads++; };
 const RealDate = Date;
@@ -310,7 +311,188 @@ async function run() {
   check(notice.isConnected && notice.style.opacity === '1', '离开提示后重新计时');
   await wait(1600);
   check(!notice.isConnected && !latest(), '淡出结束移除提示');
+  await testRoomData();
   out.textContent += 'PASS';
+}
+
+async function testRoomData() {
+  const { PinManager, GlobalPins, Settings, HistoryManager, InlineSuggest } = window.__BDS__;
+  const tab = name => document.querySelector('[data-bds-scope="' + name + '"]');
+  const panel = () => document.querySelector('[data-bds-scope]').parentElement.parentElement;
+  const find = (tag, label) => [...document.querySelectorAll(tag)].find(el => el.textContent === label);
+  store.clear();
+  room(111);
+  Settings.set('sendMode', 'instant');
+  check(!submit('/pin 本房专属') && !submit('/gpin 通用问候', true), '房间和全局收藏命令不发送');
+  check(!submit('/gpin') && !submit('/gpin 通用问候') && GlobalPins._pins.length === 1, '空命令和重复全局收藏');
+  check(submit('#1') && input.value === '本房专属' && submit('#g1', true) && input.value === '通用问候',
+    '两种编号各自取值，支持点击发送');
+  check(!submit('#g2') && input.value === '#g2', '无效全局编号不发送');
+  PinManager.addTags(0, ['应援']);
+  submit('/pins');
+  find('span', '移到全局').click();
+  check(!read('pins_111').length && read('globalPins')[1].tags[0] === '应援', '移动到全局保留标签');
+  tab('global').click();
+  check(panel().innerText.includes('#g2') && panel().innerText.includes('本房专属'), '面板切换全局收藏');
+  panel().querySelectorAll('[title="仅保留在本房间，其他直播间将不再共享"]')[1].click();
+  check(read('pins_111')[0].tags[0] === '应援' && GlobalPins._pins.length === 1, '移回本房间并保留标签');
+  key('Escape');
+  submit('/gpin 本房专属');
+  GlobalPins.addTags(1, ['应援']);
+  submit('/pins');
+  find('span', '移到全局').click();
+  check(PinManager._pins.length === 1 && GlobalPins._pins.length === 2, '目标已有相同内容和标签时保留来源');
+  key('Escape');
+  room(222);
+  check(!submit('#1') && submit('#g1') && input.value === '通用问候', '切房保留全局且隔离房间编号');
+  check(InlineSuggest._matches('通用', 'pins')[0].badge === '全局' &&
+    InlineSuggest._matches('通用', 'both').length === 1, '全局收藏参与补全及去重');
+  submit('/gpins');
+  panel().querySelector('[title="下移"]').click();
+  check(read('globalPins')[0].text === '本房专属', '全局面板独立排序');
+  key('Escape');
+  // 使用从未访问的旧版房间，验证无需手动重新登记。
+  GM_setValue(prefix + 'history_333', ['旧版问候', ...Array.from({ length: 112 }, (_, i) =>
+    ({ text: '跨房搜索' + i, ts: now + 1000 + i }))]);
+  GM_setValue(prefix + 'pins_333', [{ text: '旧版问候', tag: '问候标签' }]);
+  GM_setValue(prefix + 'mutedBlocks_444', ['旧例外']);
+  GM_setValue(prefix + 'history_invalid', ['非法房间']);
+  GM_setValue('unrelated', ['无关数据']);
+  Settings.set('historyLimit', 50);
+  check(!submit('/his all 跨房搜索') && panel().innerText.includes('共 112 条') &&
+    panel().querySelector('small').textContent === '房间 333', '跨房间查询显示来源并搜索完整存储');
+  check(panel().querySelector('small').parentElement.firstChild.textContent === '跨房搜索111', '跨房间历史时间倒序');
+  find('span', '下一页 ›').click();
+  check(panel().innerText.includes('跨房搜索101'), '全局历史翻页');
+  const search = panel().querySelector('input');
+  search.value = '旧版问候';
+  search.dispatchEvent(new Event('input'));
+  find('span', '☆').click();
+  check(read('pins_222')[0].text === '旧版问候' && read('pins_333')[0].tag === '问候标签',
+    '跨房搜索星标只影响当前房间');
+  key('ArrowDown');
+  key('Enter');
+  check(input.value === '旧版问候' && !HistoryManager._history.some(h => h.text === '旧版问候'), '键盘只填入不发送');
+  submit('/his');
+  check(!panel().innerText.includes('跨房搜索'), '默认历史仍隔离');
+  tab('allHistory').focus();
+  check(!key('Enter') && panel().innerText.includes('跨房搜索'), '键盘切换历史范围不发送');
+  key('ArrowRight');
+  check(panel().innerText.includes('跨房搜索101'), '跨房间历史键盘翻页');
+  const roomSearch = panel().querySelector('input');
+  roomSearch.value = '333';
+  roomSearch.dispatchEvent(new Event('input'));
+  check(panel().innerText.includes('共 113 条'), '按房间号搜索全部历史');
+  key('Escape');
+  check(!submit('/pins all 问候标签', true) && panel().innerText.includes('旧版问候'), '全部收藏按标签查找其他房间');
+  key('Escape');
+  submit('/pins all 通用问候');
+  check(panel().querySelector('small').textContent === '全局', '全部收藏显示全局来源');
+  key('ArrowDown');
+  check(!key('Enter') && input.value === '通用问候', '全部收藏键盘填入不附加来源标签');
+  let download;
+  const create = URL.createObjectURL;
+  URL.createObjectURL = blob => { download = blob; return create.call(URL, blob); };
+  submit('/export');
+  const single = JSON.parse(await download.text());
+  check(single.roomId === '222' && !single.rooms && !single.globalPins && single.pins.length === 1, '单房间备份格式兼容');
+  Settings.set('backupDays', 2);
+  Settings.set('backupScope', 'all');
+  check(!submit('/export all'), '全量导出命令不发送');
+  const full = JSON.parse(await download.text());
+  URL.createObjectURL = create;
+  check(full.version === '1.1.0' && full.scope === 'all' && full.rooms.length === 4 &&
+    full.globalPins.length === 2 && full.settings.historyLimit === 50, '全量文件涵盖房间、全局收藏、设置');
+  check(full.rooms.find(r => r.roomId === '333').history.length === 113 &&
+    !JSON.stringify(full).includes('非法房间') && !JSON.stringify(full).includes('无关数据'), '包含旧版全部历史且不导出无关键');
+  check(read('lastExport_all') === now && read('lastExport_333') === now, '全量导出更新各房间和全量时间');
+  now += 2 * 86400000;
+  submit('/export');
+  room(777);
+  check(document.body.innerText.includes('未全量备份'), '单房间导出不会推迟全量提醒');
+  const confirm = window.confirm;
+  const click = HTMLInputElement.prototype.click;
+  let accept = true;
+  window.confirm = () => accept;
+  HTMLInputElement.prototype.click = function () { if (this.type !== 'file') click.call(this); };
+  async function restore(data) {
+    submit('/import');
+    const picker = document.querySelector('input[type=file]');
+    const file = new File([JSON.stringify(data)], 'backup.json', { type: 'application/json' });
+    Object.defineProperty(picker, 'files', { value: [file] });
+    picker.dispatchEvent(new Event('change'));
+    for (let n = 0; n < 100 && picker.isConnected; n++) await wait(10);
+    if (picker.isConnected) throw Error('模拟读取导入文件超时');
+  }
+  store.clear();
+  room(222);
+  Settings.set('historyLimit', 200);
+  HistoryManager.save('本地历史');
+  HistoryManager.save('通用问候');
+  const original = JSON.stringify([...store]);
+  accept = false;
+  await restore(full);
+  check(JSON.stringify([...store]) === original, '取消全量导入不改变本地数据');
+  accept = true;
+  const bad = structuredClone(full);
+  bad.rooms.at(-1).roomId = '__proto__';
+  await restore(bad);
+  check(JSON.stringify([...store]) === original, '后续房间校验失败不写入前面的数据');
+  const invalidSettings = structuredClone(full);
+  invalidSettings.settings.sendMode = 'broken';
+  await restore(invalidSettings);
+  check(JSON.stringify([...store]) === original, '非法设置不写入任何数据');
+  const setValue = GM_setValue;
+  GM_setValue = (key, value) => {
+    if (key === prefix + 'globalPins') throw Error('模拟存储空间不足');
+    setValue(key, value);
+  };
+  await restore(full);
+  check(read('history_222').length === 2 && !read('history_333')?.length && !read('mutedBlocks_444')?.length &&
+    Settings.get('historyLimit') === 200 && document.body.innerText.includes('写入失败'), '写入全局收藏失败后撤销前面的房间变更');
+  GM_setValue = setValue;
+  await restore(full);
+  check(Settings.get('historyLimit') === 50 && GlobalPins._pins[0].tags[0] === '应援' &&
+    read('mutedBlocks_444')[0] === '旧例外', '恢复全局设置、收藏标签和屏蔽提示例外');
+  check(read('history_333').length === 113 && HistoryManager.length === 2 &&
+    read('history_222').at(-1).ts === now && PinManager.isPinned('旧版问候'), '合并后保留本地历史和较新时间且立即刷新');
+  await restore(full);
+  check(GlobalPins._pins.length === 2 && read('pins_333').length === 1 && read('history_333').length === 113,
+    '重复导入不会产生重复收藏或历史');
+  room(555);
+  await restore(single);
+  check(PinManager.isPinned('旧版问候') && HistoryManager.length === 1, '单房间文件仍可合并到其他房间');
+  await restore({ history: ['旧版历史'], pins: ['旧版收藏'] });
+  check(PinManager.isPinned('旧版收藏') && HistoryManager._history.at(-1).text === '通用问候', '旧格式导入按时间排序');
+  submit('/gpins');
+  const shared = [...read('globalPins'), {text: '另一页添加的内容', tags: []}];
+  GM_setValue(prefix + 'globalPins', shared);
+  panel().querySelector('[title="删除这条收藏"]').click();
+  check(JSON.stringify(read('globalPins')) === JSON.stringify(shared) &&
+    document.body.innerText.includes('收藏已变更'), '旧标签页检测到变更时不覆盖共享收藏');
+  key('Escape');
+  const maxed = Array.from({length: 50}, (_, i) => ({ text: '全局' + i, tags: [] }));
+  GM_setValue(prefix + 'globalPins', maxed);
+  submit('/pins');
+  find('span', '移到全局').click();
+  check(PinManager.isPinned('旧版收藏') && read('pins_555').length === 2 && read('globalPins')[0].text === '全局0',
+    '目标列表满时不移除源收藏也不挤掉已有内容');
+  key('Escape');
+  await restore(full);
+  check(read('globalPins').length === 50 && read('globalPins')[0].text === '全局0' &&
+    document.body.innerText.includes('容量限制'), '全量合并优先保留本地收藏并报告超限');
+  const count = downloads;
+  const listValues = GM_listValues;
+  GM_listValues = undefined;
+  check(!submit('/export all') && downloads === count && document.body.innerText.includes('GM_listValues'),
+    '缺少枚举权限时不生成残缺的全量备份');
+  GM_listValues = listValues;
+  submit('/settings');
+  find('div', '导出全量备份').click();
+  check(downloads === count + 1 && document.body.innerText.includes('已发起全量备份'), '设置面板发起全量备份');
+  key('Escape');
+  HTMLInputElement.prototype.click = click;
+  window.confirm = confirm;
 }
 async function measureFade() {
   submit('动画测试');
